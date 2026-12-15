@@ -1,0 +1,2544 @@
+diff --git a/.gitignore b/.gitignore
+index 2435c20..5636bf4 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -1,2 +1,3 @@
+ build
+ !.vscode/*
++lib/secrets.h
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b709371..9eb3d82 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -44,6 +44,9 @@ add_executable(TCC_V1
+         lib/ssd1306.c
+         lib/ntp_sync.c
+         lib/base44_client.c
++        lib/wdt_mgr.c
++        lib/previsao.c
++        lib/nucleo1.c
+ )
+ 
+ pico_set_program_name(TCC_V1 "TCC_V1")
+@@ -55,6 +58,8 @@ pico_enable_stdio_usb(TCC_V1 1)
+ 
+ target_link_libraries(TCC_V1
+         pico_stdlib
++        pico_multicore
++        hardware_watchdog
+         FatFs_SPI
+         hardware_adc
+         hardware_clocks
+@@ -77,4 +82,4 @@ target_include_directories(TCC_V1 PRIVATE
+ # Add any user requested libraries
+ 
+ 
+-pico_add_extra_outputs(TCC_V1)
+\ No newline at end of file
++pico_add_extra_outputs(TCC_V1)
+diff --git a/TCC_V1.c b/TCC_V1.c
+index 8058986..6f1f51f 100644
+--- a/TCC_V1.c
++++ b/TCC_V1.c
+@@ -1,16 +1,27 @@
+ /**
+- * main.c — Analisador de Qualidade de Energia (3 fases + neutro)
+- * Raspberry Pi Pico 2 W — Pico SDK 2.x
++ * TCC_V1.c — Analisador de Qualidade de Energia (3 fases + neutro)
++ * Raspberry Pi Pico 2 W (RP2350) — Pico SDK 2.x
+  *
+- * Une, num único pipeline multiplexado (CD74HC4067 -> ADC0/GP26):
+- *   - 4x SCT013 (L1, L2, L3, N)   -> corrente RMS
+- *   - 1x ZMPT101B                 -> tensão RMS da rede
+- * e grava tudo em CSV no cartão microSD como backup (FatFs_SPI).
++ * Divisão de tarefas entre os núcleos:
+  *
+- * O método de amostragem/calibração é o mesmo já validado nos seus
+- * arquivos multiplexador.c e ZMPT101B_teste.c — ver medicao.c.
++ *   NÚCLEO 0 (este arquivo)              NÚCLEO 1 (nucleo1.c)
++ *   ───────────────────────              ────────────────────
++ *   WiFi / TLS / Base44                  calibração dos canais
++ *   NTP                                  leitura MUX + ADC (medicao.c)
++ *   cartão SD                            potência aparente
++ *   OLED + botões                        previsão de demanda (previsao.c)
++ *   watchdog (único que alimenta)        batimento p/ o watchdog
++ *
++ *          ┌──── g_fila_medicoes ─────┐
++ *   C1 ───►│                          ├───► C0
++ *          └──── g_fila_previsoes ────┘
++ *
++ * O driver WiFi (cyw43, modo threadsafe_background) roda por interrupção
++ * no núcleo onde foi inicializado — o núcleo 0. O núcleo 1 nunca toca
++ * em WiFi/lwIP, SD ou I2C, então não há disputa de periféricos.
+  */
+ 
++#include <math.h>
+ #include <stdio.h>
+ #include "pico/stdlib.h"
+ #include "pico/stdio_usb.h"
+@@ -23,57 +34,39 @@
+ #include "oled_display.h"
+ #include "ntp_sync.h"
+ #include "base44_client.h"
+-#define NUM_CANAIS 4
++#include "nucleo1.h"
++#include "previsao.h"
++#include "wdt_mgr.h"
++
++#define NTP_RETRY_MS  (5u * 60u * 1000u)   /* re-tenta o NTP a cada 5 min se falhou */
+ 
+ /* ===== Botões via POLLING em timer de hardware =====
+- * Testamos IRQ de GPIO (exclusiva e depois compartilhada) para os
+- * botões, e as duas travam: o cyw43_arch_init() (WiFi) já é dono do
+- * mecanismo de IRQ do banco de GPIO inteiro internamente (usa um pino
+- * de GPIO como sinal de dado-pronto do chip WiFi), e qualquer tentativa
+- * de registrar handler de GPIO depois disso trava numa seção que o
+- * driver do WiFi já está gerenciando.
+- *
+- * Solução: os botões são lidos por um repeating_timer (IRQ de TIMER,
+- * subsistema totalmente separado do banco de GPIO), a cada 20ms,
+- * detectando borda de subida (0->1). Isso evita esse conflito por
+- * completo. Como efeito colateral, o polling a 20ms já funciona como
+- * debounce na prática (ruído de contato mecânico dura poucos ms).
+- */
++ * (ver histórico: IRQ de GPIO conflita com o cyw43, por isso timer) */
+ static volatile bool button_next_flag  = false;
+ static volatile bool button_mount_flag = false;
+ static bool prev_next_state  = false;
+ static bool prev_mount_state = false;
+ static repeating_timer_t button_poll_timer;
+ 
+-/* Status do SD para display */
+ static sd_status_t current_sd_status = SD_STATUS_NOT_INIT;
+ 
+-/* Roda dentro de uma IRQ de timer a cada 20ms — precisa ser rápida
+- * e não pode chamar nada bloqueante (por isso só seta flags e chama
+- * oled_display_next_page(), que é so uma variavel). */
+ static bool button_poll_callback(repeating_timer_t *rt) {
++    (void)rt;
+     bool next_state  = gpio_get(BUTTON_NEXT_PIN);
+     bool mount_state = gpio_get(BUTTON_MOUNT_PIN);
+ 
+     if (next_state && !prev_next_state) {
+         button_next_flag = true;
+-        /* Troca a página aqui mesmo: é só uma variável, não bloqueia.
+-         * Assim a página muda no instante do toque, mesmo que o
+-         * redesenho na tela só aconteça no próximo ciclo do loop. */
+         oled_display_next_page();
+     }
+     if (mount_state && !prev_mount_state) {
+         button_mount_flag = true;
+     }
+-
+     prev_next_state  = next_state;
+     prev_mount_state = mount_state;
+-    return true; /* true = continua repetindo */
++    return true;
+ }
+ 
+-/* Processa as flags setadas pelo polling. Chamado no loop principal.
+- * Operações de SD (montar/desmontar) são bloqueantes, por isso NÃO são
+- * feitas dentro do callback do timer — só a flag é setada lá. */
+ static void handle_buttons(void) {
+     if (button_next_flag) {
+         button_next_flag = false;
+@@ -83,189 +76,233 @@ static void handle_buttons(void) {
+     if (button_mount_flag) {
+         button_mount_flag = false;
+         printf("[BOTAO_MOUNT] Montar/Desmontar SD\n");
++        wdt_mgr_etapa_core0(ETAPA_SD);
+ 
+-        /* Alterna entre montado e desmontado */
+         if (current_sd_status == SD_STATUS_MOUNTED || current_sd_status == SD_STATUS_LOGGING) {
+             current_sd_status = SD_STATUS_UNMOUNTING;
+-            if (sd_logger_unmount()) {
+-                current_sd_status = SD_STATUS_NOT_INIT;
+-            } else {
+-                current_sd_status = SD_STATUS_FAILED;
+-            }
++            current_sd_status = sd_logger_unmount() ? SD_STATUS_NOT_INIT : SD_STATUS_FAILED;
+         } else {
+             current_sd_status = SD_STATUS_MOUNTING;
+-            if (sd_logger_mount()) {
+-                current_sd_status = SD_STATUS_MOUNTED;
+-            } else {
+-                current_sd_status = SD_STATUS_FAILED;
+-            }
++            current_sd_status = sd_logger_mount() ? SD_STATUS_MOUNTED : SD_STATUS_FAILED;
+         }
++        wdt_mgr_etapa_core0(ETAPA_LOOP);
+     }
+ }
+ 
+-int main(void) {
+-    stdio_usb_init();
+-    for (int i = 0; i < 50 && !stdio_usb_connected(); i++) {
+-        sleep_ms(100);
++static void configurar_botoes(void) {
++    const uint pinos[] = { BUTTON_NEXT_PIN, BUTTON_MOUNT_PIN };
++    for (int i = 0; i < 2; i++) {
++        gpio_init(pinos[i]);
++        gpio_set_function(pinos[i], GPIO_FUNC_SIO);
++        gpio_set_dir(pinos[i], GPIO_IN);
++        gpio_pull_down(pinos[i]);
+     }
++    sleep_ms(100);
++    add_repeating_timer_ms(-20, button_poll_callback, NULL, &button_poll_timer);
++    printf("[CHECK] Botoes prontos (polling via timer de 20 ms)\n");
++}
+ 
++static const char *status_corrente(float a) {
++    if (a == 0.0f)  return "SEM CARGA";
++    if (a < 1.0f)   return "LEVE";
++    if (a < 10.0f)  return "NORMAL";
++    if (a < 50.0f)  return "ALTO";
++    return "CRITICO";
++}
++
++static const char *status_tensao(float v) {
++    if (v < 10.0f)  return "SEM REDE";
++    if (v > 250.0f) return "ALERTA";
++    return "OK";
++}
++
++static void imprimir_medicao(const medicao_msg_t *m) {
++    int n_canais;
++    const canal_t *canais = nucleo1_canais(&n_canais);
++    for (int i = 0; i < n_canais && i < m->n_canais; i++) {
++        const leitura_t *l = &m->bruto[i];
++        bool corrente = canais[i].tipo == CANAL_CORRENTE;
++        printf("%-8s %-6.3f     %-7.4f    %-7.4f    %-10s %s\n",
++               canais[i].nome, l->valor, l->vrms_ac, l->dc_v,
++               corrente ? "A" : "V",
++               corrente ? status_corrente(l->valor) : status_tensao(l->valor));
++    }
++    printf("S total = %.1f VA%s\n\n", m->s_total_va,
++           (isnan(m->v_v[1]) || isnan(m->v_v[2])) ? "  (F2/F3 com tensao estimada = V1)" : "");
++}
++
++static void imprimir_previsao(const previsao_resultado_t *r) {
++    printf("[PREV] Intervalo fechado (%lu amostras): real = %.3f kVA | prox:",
++           (unsigned long)r->n_amostras, r->real_kva);
++    for (int h = 0; h < PREV_HORIZONTE; h++) printf(" %.3f", r->prev_kva[h]);
++    if (r->aquecido) {
++        printf(" | MAE modelo %.3f x persistencia %.3f kVA%s\n",
++               r->mae_modelo_kva, r->mae_ingenuo_kva,
++               r->mae_modelo_kva < r->mae_ingenuo_kva ? "  (modelo melhor)" : "");
++    } else {
++        printf(" | aquecendo (%lu/%d intervalos)\n",
++               (unsigned long)r->n_intervalos, PREV_ORDEM_AR);
++    }
++
++    float th[PREV_N_FEAT];
++    previsao_coeficientes(th);
++    printf("[PREV] theta:");
++    for (int i = 0; i < PREV_N_FEAT; i++) printf(" %.3f", th[i]);
+     printf("\n");
+-    printf("================================================\n");
++}
++
++int main(void) {
++    stdio_usb_init();
++    for (int i = 0; i < 50 && !stdio_usb_connected(); i++) sleep_ms(100);
++
++    printf("\n================================================\n");
+     printf("  Analisador de Qualidade de Energia            \n");
+-    printf("  Raspberry Pi Pico 2 W                         \n");
+-    printf("  3x SCT013 (fases) + 1x SCT013 (neutro)        \n");
+-    printf("  1x ZMPT101B (tensao) via MUX CD74HC4067       \n");
++    printf("  Raspberry Pi Pico 2 W (RP2350, 2 nucleos)     \n");
+     printf("================================================\n\n");
+ 
++    /* Watchdog o mais cedo possível. Daqui em diante todo laço de
++     * espera do núcleo 0 chama wdt_mgr_service(). */
++    wdt_mgr_init(WDT_TIMEOUT_MS);
++    wdt_mgr_etapa_core0(ETAPA_BOOT);
++
+     medicao_init();
+     oled_display_init();
+ 
+-    /* 1) SD primeiro — reivindica os canais de DMA antes do WiFi existir,
+-     * evitando que o cyw43 pegue um canal que o SD ainda ia reivindicar. */
+-    if (sd_logger_init()) {
++    /* 1) SD primeiro — reivindica os canais de DMA antes do WiFi.
++     * Se o último reset por watchdog aconteceu DENTRO do SD (cartão com
++     * defeito/mal encaixado travando o SPI), pula o SD neste boot para
++     * não entrar num ciclo infinito de resets. Dá para montar depois
++     * pelo botão 2. */
++    wdt_mgr_etapa_core0(ETAPA_SD);
++    if (wdt_mgr_etapa_travada_core0() == ETAPA_SD) {
++        current_sd_status = SD_STATUS_FAILED;
++        printf("[SD] Ultimo travamento foi no SD — iniciando SEM cartao.\n\n");
++    } else if (sd_logger_init()) {
+         current_sd_status = SD_STATUS_MOUNTED;
+-        printf("[SD] Cartao montado com sucesso e pronto para gravar.\n\n");
++        printf("[SD] Cartao montado e pronto para gravar.\n\n");
+     } else {
+         current_sd_status = SD_STATUS_FAILED;
+-        printf("[AVISO] Sistema vai continuar SEM backup em SD.\n");
+-        printf("        Verifique montagem/pinos do cartao (config.h).\n\n");
++        printf("[AVISO] Sistema vai continuar SEM backup em SD.\n\n");
+     }
+-    stdio_flush();
++    wdt_mgr_service();
+ 
+     /* 2) WiFi + NTP */
+-    printf("\n================================================\n");
+-    printf("  Conectando WiFi / Sincronizando Hora\n");
+-    printf("================================================\n");
+-    stdio_flush();
+-
+-    bool base44_ready = base44_client_connect_wifi(WIFI_SSID, WIFI_PASSWORD);
+-    bool ntp_success = false;
+-
+-    if (!base44_ready) {
+-        printf("[MAIN] WiFi indisponivel — sem NTP e sem envio ao Base44.\n");
++    wdt_mgr_etapa_core0(ETAPA_WIFI);
++    bool wifi_ok = base44_client_connect_wifi(WIFI_SSID, WIFI_PASSWORD);
++    bool ntp_ok = false;
++    wdt_mgr_etapa_core0(ETAPA_NTP);
++    if (wifi_ok) {
++        ntp_ok = ntp_sync_time_wifi_connected();
+     } else {
+-        ntp_success = ntp_sync_time_wifi_connected();
+-        if (ntp_success) {
+-            printf("[MAIN] Hora sincronizada via NTP com sucesso\n\n");
+-        } else {
+-            printf("[MAIN] Hora configurada manualmente (ou padrão)\n\n");
+-        }
++        printf("[MAIN] Sem WiFi agora — vou insistir em segundo plano.\n");
+     }
+-    stdio_flush();
+-
+-    /* 3) Botões — GPIO configurado normalmente, mas SEM registrar
+-     * nenhuma IRQ de GPIO (ver comentário no topo do arquivo). */
+-    printf("[CHECK] Configurando pinos dos botoes\n"); stdio_flush();
+-    gpio_init(BUTTON_NEXT_PIN);
+-    gpio_set_function(BUTTON_NEXT_PIN, GPIO_FUNC_SIO);  /* Forçar GPIO ao invés de UART */
+-    gpio_set_dir(BUTTON_NEXT_PIN, GPIO_IN);
+-    gpio_pull_down(BUTTON_NEXT_PIN);
+-
+-    gpio_init(BUTTON_MOUNT_PIN);
+-    gpio_set_function(BUTTON_MOUNT_PIN, GPIO_FUNC_SIO); /* Forçar GPIO ao invés de UART */
+-    gpio_set_dir(BUTTON_MOUNT_PIN, GPIO_IN);
+-    gpio_pull_down(BUTTON_MOUNT_PIN);
+-
+-    sleep_ms(100);  /* Aguardar estabilização */
+-
+-    printf("[CHECK] Iniciando timer de polling dos botoes (20ms)\n"); stdio_flush();
+-    add_repeating_timer_ms(-20, button_poll_callback, NULL, &button_poll_timer);
+-    printf("[CHECK] Botoes prontos (polling via timer)\n"); stdio_flush();
+-
+-    canal_t canais[NUM_CANAIS] = {
+-        { .nome = "L1",     .mux_ch = MUX_CH_L1,      .tipo = CANAL_CORRENTE },
+-        { .nome = "L2",     .mux_ch = MUX_CH_L2,      .tipo = CANAL_CORRENTE },
+-        { .nome = "L3",     .mux_ch = MUX_CH_L3,      .tipo = CANAL_CORRENTE },
+-        //{ .nome = "N",      .mux_ch = MUX_CH_N,       .tipo = CANAL_CORRENTE },
+-        { .nome = "Tensao", .mux_ch = MUX_CH_VOLTAGE, .tipo = CANAL_TENSAO  },
+-    };
+-
+-    printf("Aguardando estabilizacao do circuito e do MUX...\n");
+-    sleep_ms(1000);
+-
+-    printf("\n--- CALIBRACAO ---\n");
+-    printf("Mantenha os SCT013 SEM corrente (nenhuma carga ligada nas\n");
+-    printf("fases medidas) durante esta etapa. O ZMPT101B pode ficar\n");
+-    printf("ligado normalmente na rede.\n\n");
+-    for (int i = 0; i < NUM_CANAIS; i++) {
+-        medicao_calibrar_canal(&canais[i]);
++    wdt_mgr_service();
++
++    /* 3) Botões */
++    configurar_botoes();
++
++    /* 4) Lança o núcleo 1 (calibração + medição + previsão) */
++    printf("[MAIN] Iniciando nucleo 1...\n");
++    nucleo1_iniciar();
++    wdt_mgr_monitorar_core1(true);
++    while (!nucleo1_calibrado()) {
++        wdt_mgr_service();   /* só alimenta se o núcleo 1 estiver vivo */
++        sleep_ms(50);
+     }
+-    printf("--- Calibracao concluida ---\n\n");
+-    printf("Aguardando estabilizacao do sistema (%d ms) antes de iniciar...\n\n",
+-           CALIBRATION_SETTLE_MS);
+-    sleep_ms(CALIBRATION_SETTLE_MS);
+-
++    printf("[MAIN] Nucleo 1 calibrado. Operacao normal.\n\n");
+     printf("%-8s %-10s %-10s %-10s %-10s %-10s\n",
+            "Canal", "Valor", "Vrms AC", "DC (V)", "Unidade", "Status");
+-    printf("%-8s %-10s %-10s %-10s %-10s %-10s\n",
+-           "-----", "-----", "-------", "------", "-------", "------");
+ 
+-    uint32_t proximo_log_ms = to_ms_since_boot(get_absolute_time());
+-    uint32_t proximo_envio_base44_ms = to_ms_since_boot(get_absolute_time());
++    uint32_t proximo_log_ms    = 0;
++    uint32_t proximo_envio_ms  = 0;
++    uint32_t proximo_ntp_ms    = to_ms_since_boot(get_absolute_time()) + NTP_RETRY_MS;
++    bool     tem_medicao       = false;
++    medicao_msg_t ultima;
++
+     while (true) {
+-        /* Processa botões PRIMEIRO - máxima responsividade */
++        wdt_mgr_etapa_core0(ETAPA_LOOP);
++        wdt_mgr_service();
+         handle_buttons();
+-
+         uint32_t agora_ms = to_ms_since_boot(get_absolute_time());
+-        float i_l1 = 0, i_l2 = 0, i_l3 = 0, i_n = 0, v_rede = 0;
+-
+-        for (int i = 0; i < NUM_CANAIS; i++) {
+-            leitura_t leitura = medicao_ler_canal(&canais[i]);
+-            const char *unidade = (canais[i].tipo == CANAL_CORRENTE) ? "A" : "V";
+-
+-            const char *status;
+-            if (canais[i].tipo == CANAL_CORRENTE) {
+-                if (leitura.valor == 0.0f)       status = "SEM CARGA";
+-                else if (leitura.valor < 1.0f)   status = "LEVE";
+-                else if (leitura.valor < 10.0f)  status = "NORMAL";
+-                else if (leitura.valor < 50.0f)  status = "ALTO";
+-                else                             status = "CRITICO";
+-            } else {
+-                if (leitura.valor < 10.0f)        status = "SEM REDE";
+-                else if (leitura.valor > 250.0f)  status = "ALERTA";
+-                else                              status = "OK";
+-            }
+ 
+-            printf("%-8s %-6.3f     %-7.4f    %-7.4f    %-10s %s\n",
+-                   canais[i].nome, leitura.valor, leitura.vrms_ac,
+-                   leitura.dc_v, unidade, status);
++        /* ---- novas medições do núcleo 1 ---- */
++        medicao_msg_t m;
++        bool nova = false;
++        while (queue_try_remove(&g_fila_medicoes, &m)) { ultima = m; nova = true; }
+ 
+-            if (canais[i].mux_ch == MUX_CH_L1) i_l1 = leitura.valor;
+-            else if (canais[i].mux_ch == MUX_CH_L2) i_l2 = leitura.valor;
+-            else if (canais[i].mux_ch == MUX_CH_L3) i_l3 = leitura.valor;
+-            //else if (canais[i].mux_ch == MUX_CH_N)  i_n  = leitura.valor;
+-            else if (canais[i].mux_ch == MUX_CH_VOLTAGE) v_rede = leitura.valor;
+-        }
+-        printf("\n");
++        if (nova) {
++            tem_medicao = true;
++            imprimir_medicao(&ultima);
+ 
+-        /* GRAVAÇÃO NO SD — se arquivo está aberto e chegou a hora */
+-        if (sd_logger_is_logging() && agora_ms >= proximo_log_ms) {
+-            sd_logger_write(agora_ms, i_l1, i_l2, i_l3, i_n, v_rede);
+-            proximo_log_ms = agora_ms + SD_LOG_INTERVAL_MS;
++            if (sd_logger_is_logging() && (int32_t)(agora_ms - proximo_log_ms) >= 0) {
++                wdt_mgr_etapa_core0(ETAPA_SD);
++                sd_logger_write(ultima.t_ms, ultima.i_a, ultima.i_n_a,
++                                ultima.v_v, ultima.s_va, ultima.s_total_va);
++                proximo_log_ms = agora_ms + SD_LOG_INTERVAL_MS;
++            }
++            if (current_sd_status == SD_STATUS_MOUNTED && sd_logger_is_logging()) {
++                current_sd_status = SD_STATUS_LOGGING;
++            }
++
++            wdt_mgr_etapa_core0(ETAPA_OLED);
++            oled_display_show(ultima.i_a[0], ultima.i_a[1], ultima.i_a[2],
++                              ultima.i_n_a, ultima.v_ref_v, current_sd_status);
++            wdt_mgr_etapa_core0(ETAPA_LOOP);
+         }
+ 
+-        /* Atualiza status de gravação DEPOIS da escrita */
+-        if (current_sd_status == SD_STATUS_MOUNTED && sd_logger_is_logging()) {
+-            current_sd_status = SD_STATUS_LOGGING;
++        /* ---- novas previsões do núcleo 1 ---- */
++        previsao_resultado_t r;
++        while (queue_try_remove(&g_fila_previsoes, &r)) {
++            imprimir_previsao(&r);
++            oled_display_set_previsao(r.real_kva, r.prev_kva[0], r.mae_modelo_kva,
++                                      r.mae_ingenuo_kva, r.aquecido, true);
++            if (sd_logger_is_mounted()) {
++                wdt_mgr_etapa_core0(ETAPA_SD);
++                sd_logger_write_previsao(&r);
++            }
++#if BASE44_ENVIAR_PREVISAO
++            if (base44_client_wifi_inicializado()) {
++                wdt_mgr_etapa_core0(ETAPA_BASE44);
++                base44_client_send_forecast(&r);
++            }
++#endif
++            wdt_mgr_etapa_core0(ETAPA_LOOP);
+         }
+ 
+-        if (base44_ready && agora_ms >= proximo_envio_base44_ms) {
+-            char ts[24];
++        /* ---- envio ao Base44 ---- */
++        if (tem_medicao && base44_client_wifi_inicializado() &&
++            (int32_t)(agora_ms - proximo_envio_ms) >= 0) {
++            wdt_mgr_etapa_core0(ETAPA_BASE44);
++            char ts[32];
+             base44_format_timestamp(ts, sizeof(ts));
++
++            float v_envio[NUM_FASES];
++            for (int f = 0; f < NUM_FASES; f++) {
++                v_envio[f] = ultima.v_v[f];
++#if BASE44_REPLICAR_TENSAO_F1
++                if (isnan(v_envio[f])) v_envio[f] = ultima.v_ref_v;
++#endif
++            }
+             base44_reading_t leituras[] = {
+-                { "F1", v_rede, i_l1 },
+-                { "F2", v_rede, i_l2 },
+-                { "F3", v_rede, i_l3 },
++                { "F1", v_envio[0], ultima.i_a[0] },
++                { "F2", v_envio[1], ultima.i_a[1] },
++                { "F3", v_envio[2], ultima.i_a[2] },
+             };
+             base44_client_send_bulk(ts, leituras, 3);
+-            proximo_envio_base44_ms = agora_ms + BASE44_SEND_INTERVAL_MS;
++            proximo_envio_ms = to_ms_since_boot(get_absolute_time()) + BASE44_SEND_INTERVAL_MS;
++            wdt_mgr_etapa_core0(ETAPA_LOOP);
+         }
+ 
+-        oled_display_show(i_l1, i_l2, i_l3, i_n, v_rede, current_sd_status);
++        /* ---- NTP atrasado: se o boot ficou sem hora, tenta de novo ---- */
++        if (!ntp_ok && (int32_t)(agora_ms - proximo_ntp_ms) >= 0) {
++            proximo_ntp_ms = agora_ms + NTP_RETRY_MS;
++            if (base44_client_garantir_wifi()) {
++                wdt_mgr_etapa_core0(ETAPA_NTP);
++                ntp_ok = ntp_sync_tentar_rede();
++                wdt_mgr_etapa_core0(ETAPA_LOOP);
++            }
++        }
+ 
+-        sleep_ms(READ_INTERVAL_MS);
++        sleep_ms(20);
+     }
+-
+-    sd_logger_close();
+-    return 0;
+-}
+\ No newline at end of file
++}
+diff --git a/lib/base44_client.c b/lib/base44_client.c
+index 0c80716..cebf473 100644
+--- a/lib/base44_client.c
++++ b/lib/base44_client.c
+@@ -1,44 +1,64 @@
++/**
++ * base44_client.c — envio HTTPS (TLS) para a API de entidades do Base44.
++ *
++ * Mudanças em relação à versão anterior:
++ *  - tensão das fases sem sensor vai como null (ou replicada, ver config.h);
++ *  - timestamp em ISO 8601 com fuso (-03:00) — antes ia sem fuso e o
++ *    Base44 tratava como UTC, deslocando o gráfico em 3 h;
++ *  - reconexão automática do WiFi se a rede cair;
++ *  - todas as chamadas ao lwIP dentro de cyw43_arch_lwip_begin/end
++ *    (exigência do modo threadsafe_background);
++ *  - watchdog alimentado durante a espera do TLS;
++ *  - mesma rotina de POST reaproveitada para PhaseReading e LoadForecast.
++ */
++#include <math.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
++#include <time.h>
+ #include "pico/stdlib.h"
+ #include "pico/cyw43_arch.h"
+ #include "lwip/pbuf.h"
+ #include "lwip/altcp_tcp.h"
+ #include "lwip/altcp_tls.h"
+ #include "lwip/dns.h"
++#include "mbedtls/platform_time.h"
++#include "mbedtls/ssl.h"
++#include "pico/aon_timer.h"
+ 
+ #include "config.h"
+ #include "base44_client.h"
+-#include "mbedtls/platform_time.h"
+-#include "pico/aon_timer.h"
+-#include <time.h>
+-/* Exigido por MBEDTLS_PLATFORM_MS_TIME_ALT: o mbedtls não tem como
+- * obter tempo de sistema em bare-metal, então fornecemos usando o
+- * relógio interno do Pico (tempo desde o boot, em ms). Não precisa
+- * ser hora real — o mbedtls só usa isso para medir timeouts/tickets
+- * internos do TLS, não para validar certificados. */
++#include "wdt_mgr.h"
++
++/* Exigido por MBEDTLS_PLATFORM_MS_TIME_ALT (só para timeouts internos do TLS). */
+ mbedtls_ms_time_t mbedtls_ms_time(void) {
+     return (mbedtls_ms_time_t)to_ms_since_boot(get_absolute_time());
+ }
+ 
+ #define BASE44_PORT           443
+-#define BASE44_TIMEOUT_S      15
+ #define BASE44_RESP_BUF_LEN   1536
+-#define BASE44_BODY_BUF_LEN   1024
++#define BASE44_BODY_BUF_LEN   1536
+ #define BASE44_REQ_BUF_LEN    (BASE44_BODY_BUF_LEN + 512)
+ 
+ typedef struct {
+     struct altcp_pcb *pcb;
+-    bool complete;
+-    bool ok;
++    volatile bool complete;
++    volatile bool ok;
+     char resp[BASE44_RESP_BUF_LEN];
+     size_t resp_len;
+-    int timeout_s;
+ } base44_ctx_t;
+ 
+ static struct altcp_tls_config *s_tls_config = NULL;
+-static bool s_wifi_connected = false;
+-static char s_req_buf[BASE44_REQ_BUF_LEN];
++static bool        s_wifi_inicializado = false;
++static const char *s_ssid = NULL;
++static const char *s_senha = NULL;
++static uint32_t    s_ultima_tentativa_wifi_ms = 0;
++static char        s_req_buf[BASE44_REQ_BUF_LEN];
++static char        s_body[BASE44_BODY_BUF_LEN];
++
++static inline uint32_t agora_ms(void) { return to_ms_since_boot(get_absolute_time()); }
++
++/* ======================== callbacks lwIP ======================== */
+ 
+ static err_t base44_close(base44_ctx_t *ctx) {
+     err_t err = ERR_OK;
+@@ -60,7 +80,8 @@ static err_t base44_close(base44_ctx_t *ctx) {
+ 
+ static err_t base44_recv_cb(void *arg, struct altcp_pcb *pcb, struct pbuf *p, err_t err) {
+     base44_ctx_t *ctx = (base44_ctx_t *)arg;
+-    if (!p) return base44_close(ctx);
++    if (!ctx) { if (p) pbuf_free(p); return ERR_OK; }
++    if (!p) return base44_close(ctx);   /* servidor fechou: resposta completa */
+ 
+     if (err == ERR_OK && p->tot_len > 0) {
+         size_t space = (BASE44_RESP_BUF_LEN - 1) - ctx->resp_len;
+@@ -78,34 +99,39 @@ static err_t base44_recv_cb(void *arg, struct altcp_pcb *pcb, struct pbuf *p, er
+ 
+ static void base44_err_cb(void *arg, err_t err) {
+     base44_ctx_t *ctx = (base44_ctx_t *)arg;
+-    printf("[BASE44] err_cb disparado, err=%d\n", err);
+-    ctx->complete = true;
++    if (!ctx) return;
++    printf("[BASE44] erro de conexao, err=%d\n", err);
++    ctx->pcb = NULL;   /* o lwIP já liberou o pcb — não pode mais ser usado */
+     ctx->ok = false;
++    ctx->complete = true;
+ }
+ 
+ static err_t base44_poll_cb(void *arg, struct altcp_pcb *pcb) {
+     (void)pcb;
+-    return base44_close((base44_ctx_t *)arg);
++    base44_ctx_t *ctx = (base44_ctx_t *)arg;
++    if (!ctx) return ERR_OK;
++    return base44_close(ctx);
+ }
+ 
+ static err_t base44_connected_cb(void *arg, struct altcp_pcb *pcb, err_t err) {
+     base44_ctx_t *ctx = (base44_ctx_t *)arg;
+-    printf("[BASE44] connected_cb chamado, err=%d\n", err);
+-    if (err != ERR_OK) return base44_close(ctx);
++    if (err != ERR_OK) { ctx->ok = false; return base44_close(ctx); }
+ 
+     if (altcp_write(pcb, s_req_buf, strlen(s_req_buf), TCP_WRITE_FLAG_COPY) != ERR_OK) {
+-        printf("[BASE44] altcp_write() falhou\n");
++        printf("[BASE44] altcp_write() falhou (pouca memoria?)\n");
++        ctx->ok = false;
+         return base44_close(ctx);
+     }
+     altcp_output(pcb);
+     return ERR_OK;
+ }
+ 
++/* chamada com o lock do lwIP já pego */
+ static void base44_connect_ip(const ip_addr_t *ip, base44_ctx_t *ctx) {
+-    printf("[BASE44] Conectando ao IP %s : %d\n", ip4addr_ntoa(ip), BASE44_PORT);
+     err_t err = altcp_connect(ctx->pcb, ip, BASE44_PORT, base44_connected_cb);
+     if (err != ERR_OK) {
+         printf("[BASE44] altcp_connect() falhou, err=%d\n", err);
++        ctx->ok = false;
+         base44_close(ctx);
+     }
+ }
+@@ -113,95 +139,108 @@ static void base44_connect_ip(const ip_addr_t *ip, base44_ctx_t *ctx) {
+ static void base44_dns_cb(const char *name, const ip_addr_t *ip, void *arg) {
+     base44_ctx_t *ctx = (base44_ctx_t *)arg;
+     if (ip) {
+-        printf("[BASE44] DNS resolveu %s -> %s\n", name, ip4addr_ntoa(ip));
+         base44_connect_ip(ip, ctx);
+     } else {
+         printf("[BASE44] DNS falhou para %s\n", name);
++        ctx->ok = false;
+         base44_close(ctx);
+     }
+ }
+ 
+-bool base44_client_connect_wifi(const char *ssid, const char *password) {
+-    if (s_wifi_connected) return true;
++/* ======================== WiFi ======================== */
+ 
+-    printf("[BASE44] Antes de cyw43_arch_init()...\n");
+-    stdio_flush();
++bool base44_client_wifi_inicializado(void) { return s_wifi_inicializado; }
+ 
+-    if (cyw43_arch_init()) {
+-        printf("[BASE44] ERRO ao inicializar WiFi\n");
++bool base44_client_wifi_conectado(void) {
++    if (!s_wifi_inicializado) return false;
++    return cyw43_tcpip_link_status(&cyw43_state, CYW43_ITF_STA) == CYW43_LINK_UP;
++}
++
++static bool conectar_uma_vez(uint32_t timeout_ms) {
++    wdt_mgr_service();
++    int r = cyw43_arch_wifi_connect_timeout_ms(s_ssid, s_senha, CYW43_AUTH_WPA2_AES_PSK, timeout_ms);
++    wdt_mgr_service();
++    if (r != 0) {
++        printf("[WIFI] Falha ao conectar em '%s' (codigo %d)\n", s_ssid, r);
+         return false;
+     }
++    /* Power-save desligado: evita picos de corrente que atrapalham o SD. */
++    cyw43_wifi_pm(&cyw43_state, CYW43_NO_POWERSAVE_MODE);
++    printf("[WIFI] Conectado. IP: %s\n", ip4addr_ntoa(netif_ip4_addr(netif_list)));
++    return true;
++}
+ 
+-    printf("[BASE44] cyw43_arch_init() OK\n");
+-    stdio_flush();
+-    cyw43_arch_enable_sta_mode();
++bool base44_client_connect_wifi(const char *ssid, const char *password) {
++    s_ssid = ssid;
++    s_senha = password;
+ 
+-    printf("[BASE44] Conectando ao WiFi '%s'...\n", ssid);
+-    int r = -1;
+-    for (int tentativa = 1; tentativa <= 3; tentativa++) {
+-        r = cyw43_arch_wifi_connect_timeout_ms(ssid, password, CYW43_AUTH_WPA2_AES_PSK, 10000);
+-        if (r == 0) break;
+-        printf("[BASE44] Tentativa %d/3 falhou (codigo %d)%s\n",
+-               tentativa, r, tentativa < 3 ? ", tentando novamente..." : "");
+-        if (tentativa < 3) sleep_ms(2000);
++    if (!s_wifi_inicializado) {
++        if (cyw43_arch_init()) {
++            printf("[WIFI] ERRO ao inicializar o chip CYW43\n");
++            return false;
++        }
++        cyw43_arch_enable_sta_mode();
++        s_wifi_inicializado = true;
+     }
+-    if (r != 0) {
+-        printf("[BASE44] Falha ao conectar ao WiFi apos 3 tentativas (codigo %d)\n", r);
+-        cyw43_arch_deinit();
+-        return false;
++
++    printf("[WIFI] Conectando a '%s'...\n", ssid);
++    for (int tentativa = 1; tentativa <= 3; tentativa++) {
++        if (conectar_uma_vez(7000)) return true;   /* 7 s < WDT_TIMEOUT_MS */
++        if (tentativa < 3) { wdt_mgr_service(); sleep_ms(1000); }
+     }
++    printf("[WIFI] Sem rede por enquanto — vou tentar de novo a cada %d s\n",
++           BASE44_WIFI_RETRY_MS / 1000);
++    s_ultima_tentativa_wifi_ms = agora_ms();
++    return false;
++}
+ 
+-    printf("[BASE44] WiFi conectado. IP: %s\n", ip4addr_ntoa(netif_ip4_addr(netif_list)));
++bool base44_client_garantir_wifi(void) {
++    if (!s_wifi_inicializado) return false;
++    if (base44_client_wifi_conectado()) return true;
++    if (agora_ms() - s_ultima_tentativa_wifi_ms < BASE44_WIFI_RETRY_MS) return false;
+ 
+-    /* Desliga o power-save do radio. Por padrao o CYW43439 pulsa o
+-     * radio (liga/desliga em ciclos) pra economizar energia, o que
+-     * gera picos de corrente na mesma alimentacao de 3,3V usada pelo
+-     * cartao SD. Como a inicializacao do SD e sensivel a tempo (exige
+-     * pulsos de clock regulares logo no inicio), um pico de corrente
+-     * bem nessa hora pode travar a montagem do cartao. Modo continuo
+-     * evita esses picos. */
+-    cyw43_wifi_pm(&cyw43_state, CYW43_NO_POWERSAVE_MODE);
++    s_ultima_tentativa_wifi_ms = agora_ms();
++    printf("[WIFI] Link caiu, tentando reconectar...\n");
++    return conectar_uma_vez(7000);
++}
+ 
+-    s_wifi_connected = true;
+-    return true;
++/* ======================== Timestamps ======================== */
++
++void base44_format_epoch(uint32_t epoch_local_s, char *buf, size_t len) {
++    time_t t = (time_t)epoch_local_s;
++    struct tm tm_info;
++    gmtime_r(&t, &tm_info);   /* o epoch JÁ está em hora local; gmtime só "quebra" os campos */
++    snprintf(buf, len, "%04d-%02d-%02dT%02d:%02d:%02d%s",
++             tm_info.tm_year + 1900, tm_info.tm_mon + 1, tm_info.tm_mday,
++             tm_info.tm_hour, tm_info.tm_min, tm_info.tm_sec, BASE44_FUSO);
+ }
+-/* Formata o horário atual do AON timer como "YYYY-MM-DD HH:MM:SS".
+- * Atenção: o AON timer guarda hora local de Brasília (UTC-3), não UTC —
+- * é assim que o ntp_sync.c grava. Se o Base44 esperar UTC estrito,
+- * ajuste ou documente esse deslocamento na thesis. */
++
+ void base44_format_timestamp(char *buf, size_t len) {
+     struct timespec ts;
+     if (aon_timer_get_time(&ts)) {
+-        time_t t = ts.tv_sec;
+-        struct tm tm_info;
+-        gmtime_r(&t, &tm_info);
+-        snprintf(buf, len, "%04d-%02d-%02d %02d:%02d:%02d",
+-                 tm_info.tm_year + 1900, tm_info.tm_mon + 1, tm_info.tm_mday,
+-                 tm_info.tm_hour, tm_info.tm_min, tm_info.tm_sec);
++        base44_format_epoch((uint32_t)ts.tv_sec, buf, len);
+     } else {
+-        snprintf(buf, len, "2026-01-01 00:00:00");
++        snprintf(buf, len, "2026-01-01T00:00:00%s", BASE44_FUSO);
+     }
+ }
+-bool base44_client_send_bulk(const char *timestamp_iso, const base44_reading_t *readings, int count) {
+-    if (!s_wifi_connected || count <= 0) {
+-        printf("[BASE44] WiFi nao conectado ou lote vazio, ignorando envio\n");
+-        return false;
+-    }
+ 
+-    char body[BASE44_BODY_BUF_LEN];
+-    int pos = snprintf(body, sizeof(body), "[");
+-    for (int i = 0; i < count && pos < (int)sizeof(body) - 1; i++) {
+-        pos += snprintf(body + pos, sizeof(body) - pos,
+-            "%s{\"timestamp\":\"%s\",\"phase\":\"%s\",\"voltage_v\":%.2f,\"current_a\":%.3f}",
+-            (i == 0) ? "" : ",", timestamp_iso, readings[i].phase,
+-            readings[i].voltage_v, readings[i].current_a);
++/* ======================== POST genérico ======================== */
++
++static int http_status(const char *resp) {
++    /* "HTTP/1.1 201 Created" -> 201 */
++    if (strncmp(resp, "HTTP/1.", 7) != 0) return -1;
++    const char *sp = strchr(resp, ' ');
++    return sp ? atoi(sp + 1) : -1;
++}
++
++static bool base44_post(const char *path, const char *body, int body_len) {
++    if (!base44_client_garantir_wifi()) {
++        printf("[BASE44] Sem WiFi, envio ignorado (dados continuam no SD)\n");
++        return false;
+     }
+-    pos += snprintf(body + pos, sizeof(body) - pos, "]");
+-    int body_len = pos;
+-    
+ 
+-    snprintf(s_req_buf, sizeof(s_req_buf),
+-        "POST /api/entities/PhaseReading/bulk HTTP/1.1\r\n"
++    int req_len = snprintf(s_req_buf, sizeof(s_req_buf),
++        "POST %s HTTP/1.1\r\n"
+         "Host: %s\r\n"
+         "api_key: %s\r\n"
+         "appId: %s\r\n"
+@@ -210,62 +249,133 @@ bool base44_client_send_bulk(const char *timestamp_iso, const base44_reading_t *
+         "Connection: close\r\n"
+         "\r\n"
+         "%s",
+-        BASE44_HOST, BASE44_API_KEY, BASE44_APP_ID, body_len, body);
++        path, BASE44_HOST, BASE44_API_KEY, BASE44_APP_ID, body_len, body);
++    if (req_len >= (int)sizeof(s_req_buf)) {
++        printf("[BASE44] Requisicao maior que o buffer (%d bytes)\n", req_len);
++        return false;
++    }
+ 
+-    base44_ctx_t ctx;
++    static base44_ctx_t ctx;   /* static: não fica na pilha se um callback chegar atrasado */
+     memset(&ctx, 0, sizeof(ctx));
+-    ctx.timeout_s = BASE44_TIMEOUT_S;
+     ctx.ok = true;
+ 
++    cyw43_arch_lwip_begin();
+     if (!s_tls_config) {
+-        /* Sem verificacao de certificado CA (adequado para um projeto
+-         * de bancada / TCC; nao usar assim em producao real). */
++        /* Sem verificação de certificado CA (aceitável em bancada/TCC). */
+         s_tls_config = altcp_tls_create_config_client(NULL, 0);
+-        if (!s_tls_config) {
+-            printf("[BASE44] Falha ao criar config TLS\n");
+-            return false;
+-        }
+     }
+-
+-    ctx.pcb = altcp_tls_new(s_tls_config, IPADDR_TYPE_ANY);
++    if (s_tls_config) ctx.pcb = altcp_tls_new(s_tls_config, IPADDR_TYPE_ANY);
+     if (!ctx.pcb) {
+-        printf("[BASE44] Falha ao criar PCB TLS\n");
++        cyw43_arch_lwip_end();
++        printf("[BASE44] Falha ao criar conexao TLS (memoria?)\n");
+         return false;
+     }
+ 
+     altcp_arg(ctx.pcb, &ctx);
+-    altcp_poll(ctx.pcb, base44_poll_cb, ctx.timeout_s * 2);
++    altcp_poll(ctx.pcb, base44_poll_cb, (BASE44_TIMEOUT_MS / 500) + 2); /* unidade = 0,5 s */
+     altcp_recv(ctx.pcb, base44_recv_cb);
+     altcp_err(ctx.pcb, base44_err_cb);
+     mbedtls_ssl_set_hostname(altcp_tls_context(ctx.pcb), BASE44_HOST);
+ 
+-    cyw43_arch_lwip_begin();
+     ip_addr_t resolved;
+     err_t derr = dns_gethostbyname(BASE44_HOST, &resolved, base44_dns_cb, &ctx);
+-    printf("[BASE44] dns_gethostbyname retornou %d (0=OK sincrono, %d=em progresso)\n", derr, ERR_INPROGRESS);
+     if (derr == ERR_OK) {
+         base44_connect_ip(&resolved, &ctx);
+     } else if (derr != ERR_INPROGRESS) {
+-        cyw43_arch_lwip_end();
+-        printf("[BASE44] Erro ao resolver DNS (%d)\n", derr);
++        printf("[BASE44] Erro de DNS (%d)\n", derr);
++        ctx.ok = false;
+         base44_close(&ctx);
+-        return false;
+     }
+     cyw43_arch_lwip_end();
+ 
+-    uint32_t start_ms = to_ms_since_boot(get_absolute_time());
++    uint32_t inicio = agora_ms();
+     while (!ctx.complete) {
+-        if (to_ms_since_boot(get_absolute_time()) - start_ms > (uint32_t)(ctx.timeout_s * 1000)) {
+-            printf("[BASE44] Timeout no envio\n");
++        wdt_mgr_service();
++        if (agora_ms() - inicio > BASE44_TIMEOUT_MS) {
++            printf("[BASE44] Timeout (%d ms)\n", BASE44_TIMEOUT_MS);
++            cyw43_arch_lwip_begin();
++            ctx.ok = false;
+             base44_close(&ctx);
++            cyw43_arch_lwip_end();
+             break;
+         }
+         sleep_ms(20);
+     }
+ 
+-    bool http_ok = ctx.ok && (strstr(ctx.resp, "HTTP/1.1 2") || strstr(ctx.resp, "HTTP/1.0 2"));
+-    if (!http_ok) printf("[BASE44] Envio falhou. Resposta completa:\n%s\n", ctx.resp);
+-    else           printf("[BASE44] %d leitura(s) enviada(s) com sucesso\n", count);
++    int status = http_status(ctx.resp);
++    bool ok = ctx.ok && status >= 200 && status < 300;
++    if (ok) {
++        printf("[BASE44] %s -> HTTP %d (%lu ms)\n", path, status,
++               (unsigned long)(agora_ms() - inicio));
++    } else {
++        /* imprime só o começo da resposta: status + mensagem de erro do Base44 */
++        printf("[BASE44] %s FALHOU (HTTP %d). Resposta:\n%.400s\n", path, status, ctx.resp);
++    }
++    return ok;
++}
++
++/* ======================== JSON helpers ======================== */
++
++/* Escreve um float ou null (JSON não tem NaN). */
++static int json_float(char *dst, size_t len, float v, int casas) {
++    if (!isfinite(v)) return snprintf(dst, len, "null");
++    return snprintf(dst, len, "%.*f", casas, (double)v);
++}
++
++#define APPEND(...) do { \
++        int _n = snprintf(s_body + pos, sizeof(s_body) - pos, __VA_ARGS__); \
++        if (_n < 0 || pos + _n >= (int)sizeof(s_body)) { goto estouro; } \
++        pos += _n; \
++    } while (0)
++#define APPEND_F(v, c) do { \
++        int _n = json_float(s_body + pos, sizeof(s_body) - pos, (v), (c)); \
++        if (_n < 0 || pos + _n >= (int)sizeof(s_body)) { goto estouro; } \
++        pos += _n; \
++    } while (0)
++
++bool base44_client_send_bulk(const char *timestamp_iso, const base44_reading_t *readings, int count) {
++    if (count <= 0) return false;
++    int pos = 0;
++    APPEND("[");
++    for (int i = 0; i < count; i++) {
++        APPEND("%s{\"timestamp\":\"%s\",\"phase\":\"%s\",\"voltage_v\":",
++               i ? "," : "", timestamp_iso, readings[i].phase);
++        APPEND_F(readings[i].voltage_v, 2);
++        APPEND(",\"current_a\":");
++        APPEND_F(readings[i].current_a, 3);
++        APPEND("}");
++    }
++    APPEND("]");
++    return base44_post("/api/entities/PhaseReading/bulk", s_body, pos);
++
++estouro:
++    printf("[BASE44] JSON maior que o buffer\n");
++    return false;
++}
++
++bool base44_client_send_forecast(const previsao_resultado_t *r) {
++    char emitido[32], alvo[32];
++    base44_format_epoch(r->epoch_fim_s, emitido, sizeof(emitido));
++    int pos = 0;
++    APPEND("[");
++    for (int h = 0; h < PREV_HORIZONTE; h++) {
++        base44_format_epoch(r->epoch_fim_s + (uint32_t)h * r->intervalo_s, alvo, sizeof(alvo));
++        APPEND("%s{\"issued_at\":\"%s\",\"target_time\":\"%s\",\"horizon_step\":%d,"
++               "\"interval_min\":%lu,\"predicted_kva\":",
++               h ? "," : "", emitido, alvo, h + 1, (unsigned long)(r->intervalo_s / 60));
++        APPEND_F(r->prev_kva[h], 4);
++        APPEND(",\"last_actual_kva\":");
++        APPEND_F(r->real_kva, 4);
++        APPEND(",\"mae_model_kva\":");
++        APPEND_F(r->mae_modelo_kva, 4);
++        APPEND(",\"mae_naive_kva\":");
++        APPEND_F(r->mae_ingenuo_kva, 4);
++        APPEND(",\"warmed_up\":%s}", r->aquecido ? "true" : "false");
++    }
++    APPEND("]");
++    return base44_post("/api/entities/LoadForecast/bulk", s_body, pos);
+ 
+-    return http_ok;
+-}
+\ No newline at end of file
++estouro:
++    printf("[BASE44] JSON maior que o buffer\n");
++    return false;
++}
+diff --git a/lib/base44_client.h b/lib/base44_client.h
+index fb0469d..6debbc2 100644
+--- a/lib/base44_client.h
++++ b/lib/base44_client.h
+@@ -2,19 +2,41 @@
+ #define BASE44_CLIENT_H
+ 
+ #include <stdbool.h>
++#include <stdint.h>
++#include <stddef.h>
++#include "previsao.h"
+ 
+ typedef struct {
+     const char *phase;     /* "F1", "F2", "F3" ou "N" */
+-    float voltage_v;
++    float voltage_v;       /* NAN = fase sem sensor -> vai como null no JSON */
+     float current_a;
+ } base44_reading_t;
+ 
+-/* Liga o WiFi e mantém a conexão viva. Chamar uma vez, depois do NTP. */
++/* Inicializa o chip WiFi e tenta conectar. Retorna true se conectou.
++ * Mesmo se falhar, o driver fica inicializado e o cliente tenta
++ * reconectar sozinho depois (ver base44_client_garantir_wifi). */
+ bool base44_client_connect_wifi(const char *ssid, const char *password);
+ 
+-/* Envia um lote de leituras via bulkCreate. Bloqueia até completar
+- * (handshake TLS costuma levar de 1 a 3s no Pico). Retorna true em
+- * sucesso HTTP 2xx. */
++/* true se o chip WiFi foi inicializado (mesmo que a rede tenha caído). */
++bool base44_client_wifi_inicializado(void);
++
++/* true se o link está de pé AGORA. */
++bool base44_client_wifi_conectado(void);
++
++/* Se o link caiu, tenta reconectar (no máximo a cada
++ * BASE44_WIFI_RETRY_MS). Retorna true se estiver conectado ao final. */
++bool base44_client_garantir_wifi(void);
++
++/* Envia um lote de leituras para PhaseReading/bulk. Bloqueia até
++ * terminar (handshake TLS: 1-3 s), mas alimenta o watchdog enquanto
++ * espera. Retorna true em HTTP 2xx. */
+ bool base44_client_send_bulk(const char *timestamp_iso, const base44_reading_t *readings, int count);
++
++/* Envia a previsão para LoadForecast/bulk (um registro por passo do horizonte). */
++bool base44_client_send_forecast(const previsao_resultado_t *r);
++
++/* "YYYY-MM-DDTHH:MM:SS-03:00" com a hora atual / com um epoch local. */
+ void base44_format_timestamp(char *buf, size_t len);
+-#endif
+\ No newline at end of file
++void base44_format_epoch(uint32_t epoch_local_s, char *buf, size_t len);
++
++#endif
+diff --git a/lib/config.h b/lib/config.h
+index ecfc410..6901005 100644
+--- a/lib/config.h
++++ b/lib/config.h
+@@ -55,7 +55,27 @@
+ #define MUX_CH_L2         8
+ #define MUX_CH_L3         11
+ //#define MUX_CH_N          10
+-#define MUX_CH_VOLTAGE    14
++#define MUX_CH_VOLTAGE    14   /* ZMPT101B da fase F1 (V1) */
++
++/* ── Tensão por fase ────────────────────────────────────────────────
++ * Hoje só existe UM ZMPT101B, ligado na fase F1. As fases F2 e F3 NÃO
++ * têm sensor de tensão. Se um dia você instalar mais ZMPT101B, basta
++ * descomentar a linha da fase e pôr o canal livre do MUX — o resto do
++ * código (núcleo 1, SD, OLED e Base44) passa a usar a tensão medida.
++ * Canais livres no CD74HC4067 hoje: 0-7, 10, 12, 13, 15.
++ */
++// #define MUX_CH_V2      12   /* ZMPT101B da fase F2 */
++// #define MUX_CH_V3      13   /* ZMPT101B da fase F3 */
++
++/* O que fazer com a tensão das fases SEM sensor:
++ *  0 -> envia "voltage_v": null ao Base44 (honesto: "não medido").
++ *       O site precisa aceitar voltage_v vazio (campo não obrigatório)
++ *       e mostrar "—" nesse caso.
++ *  1 -> replica a tensão da F1 (comportamento antigo). Só é razoável se
++ *       você declarar no TCC que assume sistema equilibrado.
++ * Para a POTÊNCIA (SD, OLED, previsão) as fases sem sensor sempre usam
++ * a tensão da F1 como estimativa — isso fica registrado no SD. */
++#define BASE44_REPLICAR_TENSAO_F1   0
+ 
+ /* ═══════════════════════════════════════════════════════════════════════
+  * SCT013 — parâmetros de corrente [TESTADO] (multiplexador.c v4)
+@@ -80,7 +100,7 @@
+ #define GRID_VOLTAGE_V     220.0f     /* usado só como fallback/print;
+                                           a tensão real agora vem do ZMPT */
+ #define SAMPLE_DELAY_US    500
+-#define N_SAMPLES_AC       200    /* ~7 ciclos x ~30 amostras/ciclo (reduzido de 20 para acelerar) */
++#define N_SAMPLES_AC       200    /* 200 x 0,5 ms = 100 ms = 6 ciclos de 60 Hz */
+ #define N_SAMPLES_DC       333    /* 10 ciclos x ~33 amostras/ciclo        */
+ 
+ #define READ_INTERVAL_MS   500
+@@ -135,19 +155,64 @@
+ #define BUTTON_DEBOUNCE_MS  20    /* Debounce agressivo para melhor resposta */
+ #define BUTTON_HOLD_MS    1000    /* Tempo para considerar hold */
+ 
+-#define SD_LOG_FILENAME   "qualidade_energia.csv"
++/* Arquivo novo porque as colunas mudaram (tensão por fase); assim o
++ * CSV antigo não fica com dois formatos misturados. */
++#define SD_LOG_FILENAME   "qualidade_energia_v2.csv"
++#define SD_PREV_FILENAME  "previsao_demanda.csv"
+ #define SD_LOG_INTERVAL_MS 1000   /* grava uma linha por segundo */
+-#define BASE44_APP_ID   "6a4d42cc9bba8389804db7b1"
++
+ /* ═══════════════════════════════════════════════════════════════════════
+- * WiFi — sincronização NTP (Network Time Protocol)
+- * MUDE PARA SUA REDE WIFI!
++ * Credenciais (WiFi + Base44) — ficam em lib/secrets.h, que NÃO vai
++ * para o GitHub (.gitignore). Copie lib/secrets_example.h para
++ * lib/secrets.h e preencha.
+  * ═══════════════════════════════════════════════════════════════════════ */
+-#define WIFI_SSID       "computador"
+-#define WIFI_PASSWORD   "12345678"
++#include "secrets.h"
++
+ /* ═══════════════════════════════════════════════════════════════════════
+  * Base44 — API HTTPS para envio das leituras (PhaseReading)
+  * ═══════════════════════════════════════════════════════════════════════ */
+-#define BASE44_HOST      "tccjpsr.base44.app"
+-#define BASE44_API_KEY         "f2120861640f4076bf5cb51d87b7455d"
+-#define BASE44_SEND_INTERVAL_MS  4000   /* envia a cada 10s, não a cada 500ms */
+-#endif /* CONFIG_H */
+\ No newline at end of file
++#define BASE44_HOST              "tccjpsr.base44.app"
++#define BASE44_SEND_INTERVAL_MS  10000  /* envia a cada 10 s */
++#define BASE44_TIMEOUT_MS        12000  /* precisa ser < WDT_TIMEOUT_MS */
++#define BASE44_WIFI_RETRY_MS     30000  /* tenta reconectar o WiFi a cada 30 s */
++/* O AON timer guarda hora de Brasília; o timestamp vai em ISO 8601
++ * com o fuso explícito, senão o Base44 interpreta como UTC (3 h de erro). */
++#define BASE44_FUSO              "-03:00"
++
++/* Envia as previsões para uma entidade "LoadForecast" no Base44.
++ * Deixe 0 até criar a entidade no site (senão o POST volta 404). */
++#define BASE44_ENVIAR_PREVISAO   0
++
++/* ═══════════════════════════════════════════════════════════════════════
++ * Watchdog
++ * RP2350: máximo ~16,7 s. Todo laço de espera do núcleo 0 (WiFi, TLS,
++ * NTP) chama wdt_mgr_service(), então 8 s sobra com folga para o laço
++ * principal, mas pega travamentos de verdade.
++ * ═══════════════════════════════════════════════════════════════════════ */
++#define WDT_TIMEOUT_MS             8000
++/* Se o núcleo 1 ficar este tempo sem dar sinal de vida, o núcleo 0 para
++ * de alimentar o watchdog. Um ciclo de medição leva ~1,2 s. */
++#define WDT_CORE1_SILENCIO_MAX_MS  5000
++
++/* ═══════════════════════════════════════════════════════════════════════
++ * Previsão de demanda (núcleo 1) — ver previsao.h
++ * ═══════════════════════════════════════════════════════════════════════ */
++/* Duração de cada intervalo de demanda.
++ *   900 s = 15 min -> padrão da demanda medida pelas distribuidoras.
++ *                     USE ESTE no sistema de verdade.
++ *    60 s = 1 min  -> só para a bancada: dá para ver o modelo aprendendo
++ *                     em poucos minutos. Em 1 min a carga quase não muda
++ *                     de um intervalo para o outro, então a persistência
++ *                     é difícil de bater (ver tools/teste_previsao_pc.c). */
++#ifndef PREV_INTERVALO_S
++#define PREV_INTERVALO_S      60
++#endif
++#define PREV_ORDEM_AR          4   /* quantos intervalos passados o modelo usa */
++#define PREV_HORIZONTE         4   /* quantos intervalos à frente ele prevê */
++#define PREV_MIN_AMOSTRAS     10   /* mínimo de amostras p/ um intervalo valer */
++#define PREV_RLS_LAMBDA   0.999f   /* esquecimento: memória ≈ 1/(1-λ) = 1000 intervalos (~10 dias a 15 min) */
++#define PREV_RLS_DELTA     100.0f  /* P inicial = δ·I */
++#define PREV_RLS_TRACO_MAX 1.0e4f  /* anti-windup de P */
++#define PREV_ALFA_ERRO     0.05f   /* suavização do MAE (média móvel exponencial) */
++
++#endif /* CONFIG_H */
+diff --git a/lib/ntp_sync.c b/lib/ntp_sync.c
+index 7200766..5c3d875 100644
+--- a/lib/ntp_sync.c
++++ b/lib/ntp_sync.c
+@@ -22,13 +22,16 @@
+ #include <stdint.h>
+ #include "pico/stdlib.h"
+ #include "pico/aon_timer.h"
++#include "pico/stdio_usb.h"
+ #include "pico/cyw43_arch.h"
+ #include "lwip/apps/sntp.h"
+ #include "lwip/dns.h"
+ #include "lwip/tcp.h"
+ #include "ntp_sync.h"
++#include "wdt_mgr.h"
+ 
+-#define SNTP_TIMEOUT_MS 10000  /* timeout de 10s pra sincronizar via NTP */
++#define SNTP_TIMEOUT_MS 10000
++#define NTP_MANUAL_TIMEOUT_MS 30000  /* espera no máx. 30 s pela digitação */  /* timeout de 10s pra sincronizar via NTP */
+ 
+ #define HTTP_TIME_HOST    "ntp.br"
+ #define HTTP_TIME_PORT    80
+@@ -112,13 +115,25 @@ static bool read_datetime_from_user(struct tm *tm_out) {
+     fflush(stdout);
+ 
+     /* Lê até 29 caracteres ou newline */
++    /* getchar() bloqueava PARA SEMPRE quando não havia ninguém no
++     * terminal USB — com watchdog isso viraria um loop de resets.
++     * Agora: só pergunta se o USB estiver conectado, e desiste depois
++     * de NTP_MANUAL_TIMEOUT_MS, alimentando o watchdog enquanto espera. */
++    if (!stdio_usb_connected()) {
++        printf("[NTP] Sem terminal USB — pulando entrada manual\n");
++        return false;
++    }
++    uint32_t inicio_ms = to_ms_since_boot(get_absolute_time());
+     int i = 0;
+     while (i < (int)sizeof(input) - 1) {
+-        int c = getchar();
+-        if (c < 0) {
+-            /* timeout ou erro */
++        wdt_mgr_service();
++        if (to_ms_since_boot(get_absolute_time()) - inicio_ms > NTP_MANUAL_TIMEOUT_MS) {
++            printf("\n[NTP] Tempo esgotado para entrada manual\n");
+             return false;
+         }
++        int c = getchar_timeout_us(200 * 1000);
++        if (c == PICO_ERROR_TIMEOUT) continue;
++        if (c < 0) return false;
+         if (c == '\n' || c == '\r') {
+             break;
+         }
+@@ -178,15 +193,18 @@ void ntp_sync_set_system_time(uint32_t sec) {
+  */
+ static bool try_sntp_sync(void) {
+     printf("[NTP] Iniciando sincronização SNTP (UDP/123)...\n");
++    cyw43_arch_lwip_begin();
+     sntp_setservername(0, "pool.ntp.org");
+     sntp_setoperatingmode(SNTP_OPMODE_POLL);
+     sntp_init();
++    cyw43_arch_lwip_end();
+ 
+     sntp_time_received = false;
+     uint32_t start_ms = to_ms_since_boot(get_absolute_time());
+ 
+     while (!sntp_time_received) {
+         cyw43_arch_poll();
++        wdt_mgr_service();
+ 
+         if (to_ms_since_boot(get_absolute_time()) - start_ms > SNTP_TIMEOUT_MS) {
+             printf("[NTP] Timeout SNTP (%u ms) — porta UDP/123 pode estar bloqueada nesta rede\n",
+@@ -197,7 +215,9 @@ static bool try_sntp_sync(void) {
+         sleep_ms(10);
+     }
+ 
++    cyw43_arch_lwip_begin();
+     sntp_stop();
++    cyw43_arch_lwip_end();
+ 
+     return sntp_time_received;
+ }
+@@ -353,13 +373,16 @@ static bool try_http_sync(void) {
+     printf("[NTP] Tentando fallback via HTTP (porta 80), host '%s'...\n", HTTP_TIME_HOST);
+ 
+     http_dns_done = false;
++    cyw43_arch_lwip_begin();
+     err_t dns_err = dns_gethostbyname(HTTP_TIME_HOST, &http_resolved_addr, http_dns_cb, NULL);
++    cyw43_arch_lwip_end();
+ 
+     if (dns_err == ERR_INPROGRESS) {
+         uint32_t start_ms = to_ms_since_boot(get_absolute_time());
+         while (!http_dns_done &&
+                (to_ms_since_boot(get_absolute_time()) - start_ms) < HTTP_DNS_TIMEOUT_MS) {
+             cyw43_arch_poll();
++            wdt_mgr_service();
+             sleep_ms(10);
+         }
+         if (!http_dns_done) {
+@@ -374,8 +397,10 @@ static bool try_http_sync(void) {
+     http_time_ctx_t ctx;
+     memset(&ctx, 0, sizeof(ctx));
+ 
++    cyw43_arch_lwip_begin();
+     struct tcp_pcb *pcb = tcp_new();
+     if (!pcb) {
++        cyw43_arch_lwip_end();
+         printf("[HTTP-TIME] Falha ao criar socket TCP\n");
+         return false;
+     }
+@@ -385,6 +410,7 @@ static bool try_http_sync(void) {
+     tcp_err(pcb, http_time_err_cb);
+ 
+     err_t c_err = tcp_connect(pcb, &http_resolved_addr, HTTP_TIME_PORT, http_time_connected_cb);
++    cyw43_arch_lwip_end();
+     if (c_err != ERR_OK) {
+         printf("[HTTP-TIME] Erro ao conectar (código %d)\n", c_err);
+         return false;
+@@ -393,6 +419,7 @@ static bool try_http_sync(void) {
+     uint32_t start_ms = to_ms_since_boot(get_absolute_time());
+     while (!ctx.done && (to_ms_since_boot(get_absolute_time()) - start_ms) < HTTP_TIMEOUT_MS) {
+         cyw43_arch_poll();
++        wdt_mgr_service();
+         sleep_ms(10);
+     }
+ 
+@@ -407,11 +434,7 @@ static bool try_http_sync(void) {
+ 
+     return parse_http_date_header(ctx.buf);
+ }
+-bool ntp_sync_time_wifi_connected(void) {
+-    printf("\n================================================\n");
+-    printf("  Sincronização de Hora (NTP / HTTP)\n");
+-    printf("================================================\n\n");
+-
++bool ntp_sync_tentar_rede(void) {
+     /* 1) Tenta via SNTP (UDP/123) */
+     if (try_sntp_sync()) {
+         printf("[NTP] Sincronização via SNTP concluída com sucesso!\n\n");
+@@ -423,6 +446,15 @@ bool ntp_sync_time_wifi_connected(void) {
+         printf("[NTP] Sincronização via HTTP concluída com sucesso!\n\n");
+         return true;
+     }
++    return false;
++}
++
++bool ntp_sync_time_wifi_connected(void) {
++    printf("\n================================================\n");
++    printf("  Sincronização de Hora (NTP / HTTP)\n");
++    printf("================================================\n\n");
++
++    if (ntp_sync_tentar_rede()) return true;
+ 
+     printf("[NTP] SNTP e HTTP falharam, tentando entrada manual...\n");
+ 
+diff --git a/lib/ntp_sync.h b/lib/ntp_sync.h
+index 665c20a..a517c5f 100644
+--- a/lib/ntp_sync.h
++++ b/lib/ntp_sync.h
+@@ -23,4 +23,8 @@
+  */
+ bool ntp_sync_time(const char *wifi_ssid, const char *wifi_password);
+ bool ntp_sync_time_wifi_connected(void);
++
++/* Só SNTP -> HTTP, sem pedir hora pelo terminal. Para ressincronizar
++ * em segundo plano depois que a rede voltar. */
++bool ntp_sync_tentar_rede(void);
+ #endif /* NTP_SYNC_H */
+diff --git a/lib/nucleo1.c b/lib/nucleo1.c
+new file mode 100644
+index 0000000..bb6cf84
+--- /dev/null
++++ b/lib/nucleo1.c
+@@ -0,0 +1,159 @@
++/**
++ * nucleo1.c — ver nucleo1.h
++ */
++#include <math.h>
++#include <stdio.h>
++#include <time.h>
++#include "pico/stdlib.h"
++#include "pico/multicore.h"
++#include "pico/aon_timer.h"
++
++#include "config.h"
++#include "nucleo1.h"
++#include "wdt_mgr.h"
++
++queue_t g_fila_medicoes;
++queue_t g_fila_previsoes;
++
++static volatile bool s_calibrado = false;
++
++/* Ordem livre: cada canal diz a qual fase pertence e o que mede. */
++typedef struct {
++    canal_t canal;
++    int8_t  fase;   /* 0..2 = F1..F3, -1 = neutro */
++} canal_fase_t;
++
++static canal_fase_t s_tabela[] = {
++    { { .nome = "L1",  .mux_ch = MUX_CH_L1,      .tipo = CANAL_CORRENTE }, 0 },
++    { { .nome = "L2",  .mux_ch = MUX_CH_L2,      .tipo = CANAL_CORRENTE }, 1 },
++    { { .nome = "L3",  .mux_ch = MUX_CH_L3,      .tipo = CANAL_CORRENTE }, 2 },
++#ifdef MUX_CH_N
++    { { .nome = "N",   .mux_ch = MUX_CH_N,       .tipo = CANAL_CORRENTE }, -1 },
++#endif
++    { { .nome = "V1",  .mux_ch = MUX_CH_VOLTAGE, .tipo = CANAL_TENSAO   }, 0 },
++#ifdef MUX_CH_V2
++    { { .nome = "V2",  .mux_ch = MUX_CH_V2,      .tipo = CANAL_TENSAO   }, 1 },
++#endif
++#ifdef MUX_CH_V3
++    { { .nome = "V3",  .mux_ch = MUX_CH_V3,      .tipo = CANAL_TENSAO   }, 2 },
++#endif
++};
++#define N_TABELA ((int)(sizeof(s_tabela) / sizeof(s_tabela[0])))
++
++/* cópia só com os canal_t, para o núcleo 0 consultar nomes */
++static canal_t s_canais_publicos[N_TABELA];
++
++const canal_t *nucleo1_canais(int *n) {
++    *n = N_TABELA;
++    return s_canais_publicos;
++}
++
++bool nucleo1_calibrado(void) {
++    return s_calibrado;
++}
++
++static uint32_t epoch_local_s(void) {
++    struct timespec ts;
++    if (aon_timer_get_time(&ts)) return (uint32_t)ts.tv_sec;
++    return to_ms_since_boot(get_absolute_time()) / 1000u;  /* sem relógio: usa uptime */
++}
++
++/* Coloca na fila; se estiver cheia, descarta a mais antiga (o núcleo 0
++ * só precisa da informação mais recente). */
++static void fila_por_mais_recente(queue_t *q, const void *item) {
++    if (!queue_try_add(q, item)) {
++        uint8_t lixo[sizeof(medicao_msg_t) > sizeof(previsao_resultado_t)
++                     ? sizeof(medicao_msg_t) : sizeof(previsao_resultado_t)];
++        queue_try_remove(q, lixo);
++        queue_try_add(q, item);
++    }
++}
++
++static void espera_com_batimento(uint32_t ms) {
++    while (ms > 0) {
++        uint32_t passo = ms > 500 ? 500 : ms;
++        wdt_mgr_heartbeat_core1();
++        sleep_ms(passo);
++        ms -= passo;
++    }
++}
++
++static void core1_main(void) {
++    wdt_mgr_heartbeat_core1();
++    wdt_mgr_etapa_core1(ETAPA_C1_CALIBRACAO);
++
++    printf("\n[C1] --- CALIBRACAO (nucleo 1) ---\n");
++    printf("[C1] Mantenha os SCT013 SEM corrente. O ZMPT101B pode ficar na rede.\n");
++    for (int i = 0; i < N_TABELA; i++) {
++        medicao_calibrar_canal(&s_tabela[i].canal);
++        wdt_mgr_heartbeat_core1();
++    }
++    for (int i = 0; i < N_TABELA; i++) s_canais_publicos[i] = s_tabela[i].canal;
++    printf("[C1] Calibracao concluida. Estabilizando %d ms...\n", CALIBRATION_SETTLE_MS);
++    espera_com_batimento(CALIBRATION_SETTLE_MS);
++
++    previsao_init();
++    __sync_synchronize();   /* garante que s_canais_publicos já está visível ao núcleo 0 */
++    s_calibrado = true;
++
++    while (true) {
++        wdt_mgr_heartbeat_core1();
++        wdt_mgr_etapa_core1(ETAPA_C1_MEDICAO);
++
++        medicao_msg_t m = {0};
++        m.i_n_a = NAN;
++        for (int f = 0; f < NUM_FASES; f++) m.v_v[f] = NAN;
++        m.n_canais = (uint8_t)(N_TABELA < MAX_CANAIS ? N_TABELA : MAX_CANAIS);
++
++        for (int i = 0; i < N_TABELA; i++) {
++            leitura_t l = medicao_ler_canal(&s_tabela[i].canal);
++            if (i < MAX_CANAIS) m.bruto[i] = l;
++            int8_t fase = s_tabela[i].fase;
++
++            if (s_tabela[i].canal.tipo == CANAL_CORRENTE) {
++                if (fase < 0) m.i_n_a = l.valor;
++                else          m.i_a[fase] = l.valor;
++            } else {
++                m.v_v[fase] = l.valor;
++            }
++            wdt_mgr_heartbeat_core1();
++        }
++
++        m.t_ms    = to_ms_since_boot(get_absolute_time());
++        m.epoch_s = epoch_local_s();
++        m.v_ref_v = m.v_v[0];
++
++        /* Potência aparente: fases sem sensor de tensão usam V1.
++         * (S = Vrms·Irms. Não dá para calcular potência ATIVA nem fator
++         * de potência porque V e I não são amostrados ao mesmo tempo —
++         * o MUX lê um canal de cada vez.) */
++        m.s_total_va = 0.0f;
++        for (int f = 0; f < NUM_FASES; f++) {
++            float v = isnan(m.v_v[f]) ? m.v_ref_v : m.v_v[f];
++            m.s_va[f] = v * m.i_a[f];
++            m.s_total_va += m.s_va[f];
++        }
++
++        fila_por_mais_recente(&g_fila_medicoes, &m);
++
++        wdt_mgr_etapa_core1(ETAPA_C1_PREVISAO);
++        previsao_resultado_t r;
++        if (previsao_adicionar_amostra(m.s_total_va, m.epoch_s, &r)) {
++            fila_por_mais_recente(&g_fila_previsoes, &r);
++        }
++
++        espera_com_batimento(READ_INTERVAL_MS);
++    }
++}
++
++/* A pilha padrão do núcleo 1 no SDK é só 2 KB. printf com float (usado
++ * na calibração) + as estruturas locais passam perto disso, e estouro de
++ * pilha no núcleo 1 corrompe memória silenciosamente. 8 KB dá folga. */
++#define NUCLEO1_PILHA_PALAVRAS 2048
++static uint32_t s_pilha_core1[NUCLEO1_PILHA_PALAVRAS];
++
++void nucleo1_iniciar(void) {
++    queue_init(&g_fila_medicoes,  sizeof(medicao_msg_t),        4);
++    queue_init(&g_fila_previsoes, sizeof(previsao_resultado_t), 4);
++    multicore_launch_core1_with_stack(core1_main, s_pilha_core1, sizeof(s_pilha_core1));
++}
+diff --git a/lib/nucleo1.h b/lib/nucleo1.h
+new file mode 100644
+index 0000000..b362410
+--- /dev/null
++++ b/lib/nucleo1.h
+@@ -0,0 +1,52 @@
++/**
++ * nucleo1.h — Tudo que roda no núcleo 1 do RP2350:
++ *   1) calibração e leitura dos canais (MUX + ADC)  -> medicao.c
++ *   2) previsão de demanda (RLS online)             -> previsao.c
++ *
++ * O núcleo 0 fica com o que é "lento e imprevisível": WiFi/TLS (Base44),
++ * NTP, cartão SD, OLED e botões. Assim um envio HTTPS que demora 3 s, ou
++ * um f_sync() lento no SD, não atrasa nem distorce a amostragem.
++ *
++ * Comunicação entre núcleos: duas filas (pico/util/queue.h), que já são
++ * seguras entre núcleos (usam spin lock de hardware internamente).
++ *   núcleo 1 -> núcleo 0 : g_fila_medicoes  (medicao_msg_t)
++ *   núcleo 1 -> núcleo 0 : g_fila_previsoes (previsao_resultado_t)
++ */
++#ifndef NUCLEO1_H
++#define NUCLEO1_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include "pico/util/queue.h"
++#include "medicao.h"
++#include "previsao.h"
++
++#define NUM_FASES     3
++#define MAX_CANAIS    8
++
++typedef struct {
++    uint32_t t_ms;              /* ms desde o boot */
++    uint32_t epoch_s;           /* hora local (AON timer) */
++    float    i_a[NUM_FASES];    /* corrente RMS por fase (A) */
++    float    i_n_a;             /* corrente de neutro (A), NAN se não medida */
++    float    v_v[NUM_FASES];    /* tensão RMS por fase (V), NAN = fase sem sensor */
++    float    v_ref_v;           /* tensão da F1, usada como estimativa nas fases sem sensor */
++    float    s_va[NUM_FASES];   /* potência aparente por fase (VA) */
++    float    s_total_va;
++    uint8_t  n_canais;
++    leitura_t bruto[MAX_CANAIS]; /* leitura crua de cada canal (debug) */
++} medicao_msg_t;
++
++extern queue_t g_fila_medicoes;
++extern queue_t g_fila_previsoes;
++
++/* Cria as filas e lança o núcleo 1 (que começa calibrando). */
++void nucleo1_iniciar(void);
++
++/* true depois que o núcleo 1 terminou a calibração. */
++bool nucleo1_calibrado(void);
++
++/* Tabela de canais (somente leitura no núcleo 0, para imprimir nomes). */
++const canal_t *nucleo1_canais(int *n);
++
++#endif /* NUCLEO1_H */
+diff --git a/lib/oled_display.c b/lib/oled_display.c
+index 628f531..4a59229 100644
+--- a/lib/oled_display.c
++++ b/lib/oled_display.c
+@@ -2,6 +2,7 @@
+  * oled_display.c — display com suporte a múltiplas páginas
+  */
+ #include <stdio.h>
++#include <math.h>
+ #include "pico/stdlib.h"
+ #include "hardware/i2c.h"
+ #include "ssd1306.h"
+@@ -19,6 +20,37 @@ static float last_i_n = 0;
+ static float last_v_rede = 0;
+ static sd_status_t last_sd_status = SD_STATUS_NOT_INIT;
+ 
++static float prev_real = 0, prev_prox = 0, prev_mae_m = 0, prev_mae_i = 0;
++static bool  prev_aquecido = false, prev_valido = false;
++
++void oled_display_set_previsao(float real_kva, float prev_kva, float mae_modelo,
++                               float mae_ingenuo, bool aquecido, bool valido) {
++    prev_real = real_kva; prev_prox = prev_kva;
++    prev_mae_m = mae_modelo; prev_mae_i = mae_ingenuo;
++    prev_aquecido = aquecido; prev_valido = valido;
++}
++
++static void display_page_previsao(void) {
++    char linha[24];
++    ssd1306_fill(&ssd, false);
++    ssd1306_draw_string(&ssd, "Previsao 4/4", 0, 0);
++    if (!prev_valido) {
++        ssd1306_draw_string(&ssd, "Aguardando", 0, 16);
++        ssd1306_draw_string(&ssd, "1o intervalo", 0, 32);
++    } else {
++        snprintf(linha, sizeof(linha), "Real:%6.3fkVA", prev_real);
++        ssd1306_draw_string(&ssd, linha, 0, 16);
++        snprintf(linha, sizeof(linha), "Prox:%6.3fkVA", prev_prox);
++        ssd1306_draw_string(&ssd, linha, 0, 32);
++        if (prev_aquecido)
++            snprintf(linha, sizeof(linha), "E%.3f/%.3f", prev_mae_m, prev_mae_i);
++        else
++            snprintf(linha, sizeof(linha), "Aprendendo...");
++        ssd1306_draw_string(&ssd, linha, 0, 48);
++    }
++    ssd1306_send_data(&ssd);
++}
++
+ void oled_display_init(void) {
+     i2c_init(OLED_I2C_PORT, OLED_I2C_BAUD);
+     gpio_set_function(OLED_SDA_PIN, GPIO_FUNC_I2C);
+@@ -53,10 +85,10 @@ static void display_page_measurements_1(void) {
+     ssd1306_fill(&ssd, false);
+     
+     /* Título */
+-    ssd1306_draw_string(&ssd, "Pagina 1/3", 0, 0);
++    ssd1306_draw_string(&ssd, "Pagina 1/4", 0, 0);
+     
+     /* Tensão RMS */
+-    snprintf(linha, sizeof(linha), "V: %6.1f V", last_v_rede);
++    snprintf(linha, sizeof(linha), "V1: %6.1f V", last_v_rede);
+     ssd1306_draw_string(&ssd, linha, 0, 16);
+ 
+     /* Fase L1 */
+@@ -76,14 +108,15 @@ static void display_page_measurements_2(void) {
+     ssd1306_fill(&ssd, false);
+     
+     /* Título */
+-    ssd1306_draw_string(&ssd, "Pagina 2/3", 0, 0);
++    ssd1306_draw_string(&ssd, "Pagina 2/4", 0, 0);
+     
+     /* Fase L3 */
+     snprintf(linha, sizeof(linha), "L3: %6.2f A", last_i_l3);
+     ssd1306_draw_string(&ssd, linha, 0, 16);
+ 
+     /* Neutro */
+-    snprintf(linha, sizeof(linha), "N : %6.2f A", last_i_n);
++    if (isnan(last_i_n)) snprintf(linha, sizeof(linha), "N :   --");
++    else                 snprintf(linha, sizeof(linha), "N : %6.2f A", last_i_n);
+     ssd1306_draw_string(&ssd, linha, 0, 32);
+ 
+     /* Total de corrente */
+@@ -100,7 +133,7 @@ static void display_page_system_info(void) {
+     ssd1306_fill(&ssd, false);
+     
+     /* Título */
+-    ssd1306_draw_string(&ssd, "Info Sistema", 0, 0);
++    ssd1306_draw_string(&ssd, "Sistema 3/4", 0, 0);
+     
+     /* Status do SD */
+     ssd1306_draw_string(&ssd, "MicroSD:", 0, 16);
+@@ -155,6 +188,9 @@ void oled_display_show(float i_l1, float i_l2, float i_l3, float i_n,
+         case PAGE_SYSTEM_INFO:
+             display_page_system_info();
+             break;
++        case PAGE_PREVISAO:
++            display_page_previsao();
++            break;
+         default:
+             break;
+     }
+diff --git a/lib/oled_display.h b/lib/oled_display.h
+index 42098ea..9dd772f 100644
+--- a/lib/oled_display.h
++++ b/lib/oled_display.h
+@@ -20,6 +20,7 @@ typedef enum {
+     PAGE_MEASUREMENTS_1,   /* Página 1: L1, L2, Tensão */
+     PAGE_MEASUREMENTS_2,   /* Página 2: L3, N */
+     PAGE_SYSTEM_INFO,      /* Página 3: Info do sistema (SD) */
++    PAGE_PREVISAO,         /* Página 4: previsão de demanda (núcleo 1) */
+     NUM_PAGES
+ } display_page_t;
+ 
+@@ -30,6 +31,10 @@ void oled_display_show(float i_l1, float i_l2, float i_l3, float i_n,
+ 
+ void oled_display_next_page(void);
+ 
++/* Atualiza os números mostrados na página de previsão. */
++void oled_display_set_previsao(float real_kva, float prev_kva, float mae_modelo,
++                               float mae_ingenuo, bool aquecido, bool valido);
++
+ void oled_display_set_page(display_page_t page);
+ 
+ display_page_t oled_display_get_current_page(void);
+diff --git a/lib/previsao.c b/lib/previsao.c
+new file mode 100644
+index 0000000..2d71545
+--- /dev/null
++++ b/lib/previsao.c
+@@ -0,0 +1,259 @@
++/**
++ * previsao.c — ver previsao.h
++ *
++ * Roda inteiramente no núcleo 1. Não usa malloc, não usa printf no
++ * caminho normal e não toca em nenhum periférico — só matemática em
++ * float (FPU de precisão simples do Cortex-M33).
++ */
++#include <math.h>
++#include <string.h>
++#include "previsao.h"
++
++#define N PREV_N_FEAT
++#define P PREV_ORDEM_AR
++
++/* ---- estado do modelo ---- */
++static float s_theta[N];          /* coeficientes */
++static float s_P[N][N];           /* matriz de covariância do RLS */
++
++/* ---- histórico de demanda (kVA), s_hist[0] = intervalo mais recente ---- */
++static float s_hist[P];
++static int   s_n_hist;
++
++/* ---- memória de 24 h: demanda do mesmo horário no dia anterior ----
++ * Carga residencial/comercial repete o padrão diário; "o que aconteceu
++ * ontem neste horário" costuma ser a variável mais informativa depois
++ * do valor mais recente. Guarda um valor por intervalo do dia. */
++#define N_DIA (86400 / PREV_INTERVALO_S)
++static float   s_dia_val[N_DIA];
++static int64_t s_dia_idx[N_DIA];   /* qual intervalo gravou cada posição */
++
++/* ---- acumulador do intervalo corrente ---- */
++static int64_t  s_idx_atual = -1; /* índice do intervalo: epoch / PREV_INTERVALO_S */
++static double   s_soma_va;
++static uint32_t s_n_amostras;
++
++/* ---- avaliação ---- */
++static float    s_prev_1passo = NAN; /* previsão feita para o intervalo que vai fechar */
++static float    s_mae_modelo  = 0.0f;
++static float    s_mae_ingenuo = 0.0f;
++static uint32_t s_n_avaliados = 0;
++static uint32_t s_n_intervalos = 0;
++
++static void rls_reset(void) {
++    memset(s_theta, 0, sizeof(s_theta));
++    /* Chute inicial = persistência (θ1 = 1): enquanto o modelo ainda não
++     * aprendeu nada, ele se comporta como "amanhã igual a hoje". */
++    s_theta[1] = 1.0f;
++    memset(s_P, 0, sizeof(s_P));
++    for (int i = 0; i < N; i++) s_P[i][i] = PREV_RLS_DELTA;
++}
++
++void previsao_init(void) {
++    rls_reset();
++    s_n_hist = 0;
++    for (int i = 0; i < N_DIA; i++) { s_dia_val[i] = 0.0f; s_dia_idx[i] = -1; }
++    s_idx_atual = -1;
++    s_soma_va = 0.0;
++    s_n_amostras = 0;
++    s_prev_1passo = NAN;
++    s_mae_modelo = s_mae_ingenuo = 0.0f;
++    s_n_avaliados = 0;
++    s_n_intervalos = 0;
++}
++
++void previsao_coeficientes(float *theta_out) {
++    memcpy(theta_out, s_theta, sizeof(s_theta));
++}
++
++/* Demanda registrada exatamente 1 dia antes do intervalo idx_alvo.
++ * Se ainda não existe (primeiro dia, ou buraco), usa 'reserva'. */
++static float dia_anterior(int64_t idx_alvo, float reserva) {
++    int64_t idx = idx_alvo - N_DIA;
++    if (idx < 0) return reserva;
++    int pos = (int)(idx % N_DIA);
++    return (s_dia_idx[pos] == idx) ? s_dia_val[pos] : reserva;
++}
++
++/* Monta o vetor de entrada x:
++ *   [1, y(t)..y(t-P+1), y(mesmo horário ontem), sin h, cos h, sin 2h, cos 2h]
++ * Duas harmônicas do dia permitem dois picos (manhã e noite). */
++static void montar_x(float x[N], const float lags[P], int64_t idx_alvo) {
++    x[0] = 1.0f;
++    for (int k = 0; k < P; k++) x[1 + k] = lags[k];
++    x[P + 1] = dia_anterior(idx_alvo, lags[0]);
++    uint32_t meio = (uint32_t)(idx_alvo * PREV_INTERVALO_S) + PREV_INTERVALO_S / 2;
++    float h = (float)(meio % 86400u) / 3600.0f;            /* 0..24 */
++    float ang = 2.0f * (float)M_PI * h / 24.0f;
++    x[P + 2] = sinf(ang);
++    x[P + 3] = cosf(ang);
++    x[P + 4] = sinf(2.0f * ang);
++    x[P + 5] = cosf(2.0f * ang);
++}
++
++static float produto(const float a[N], const float b[N]) {
++    float acc = 0.0f;
++    for (int i = 0; i < N; i++) acc += a[i] * b[i];
++    return acc;
++}
++
++/* Uma iteração de Mínimos Quadrados Recursivos com esquecimento λ:
++ *   k = P·x / (λ + xᵀ·P·x)
++ *   θ = θ + k·(y − θᵀx)
++ *   P = (P − k·xᵀ·P) / λ                                         */
++static void rls_atualizar(const float x[N], float y) {
++    float Px[N];
++    for (int i = 0; i < N; i++) {
++        float acc = 0.0f;
++        for (int j = 0; j < N; j++) acc += s_P[i][j] * x[j];
++        Px[i] = acc;
++    }
++    float denom = PREV_RLS_LAMBDA + produto(x, Px);
++    if (!(denom > 1e-9f)) { rls_reset(); return; }
++
++    float erro = y - produto(s_theta, x);
++    float k[N];
++    for (int i = 0; i < N; i++) {
++        k[i] = Px[i] / denom;
++        s_theta[i] += k[i] * erro;
++    }
++
++    const float inv_lambda = 1.0f / PREV_RLS_LAMBDA;
++    float traco = 0.0f;
++    for (int i = 0; i < N; i++) {
++        for (int j = i; j < N; j++) {
++            /* P é simétrica: calcula só o triângulo superior e espelha.
++             * Isso também evita que erros de arredondamento em float
++             * deixem P assimétrica com o tempo. */
++            float v = (s_P[i][j] - k[i] * Px[j]) * inv_lambda;
++            s_P[i][j] = v;
++            s_P[j][i] = v;
++        }
++        traco += s_P[i][i];
++    }
++
++    /* Proteção contra "estouro" de P (windup): quando a carga fica
++     * constante por horas (ex.: madrugada sem consumo), x não excita
++     * todas as direções e P cresce sem limite por causa do λ < 1.
++     * Limitar o traço mantém o modelo estável. */
++    if (!isfinite(traco) || traco <= 0.0f) {
++        rls_reset();
++        return;
++    }
++    if (traco > PREV_RLS_TRACO_MAX) {
++        float esc = PREV_RLS_TRACO_MAX / traco;
++        for (int i = 0; i < N; i++)
++            for (int j = 0; j < N; j++) s_P[i][j] *= esc;
++    }
++    for (int i = 0; i < N; i++) {
++        if (!isfinite(s_theta[i])) { rls_reset(); return; }
++    }
++}
++
++/* Previsão recursiva de H passos: cada previsão vira "atraso" da próxima */
++static void prever_horizonte(float out[PREV_HORIZONTE], int64_t idx_prox) {
++    float lags[P];
++    memcpy(lags, s_hist, sizeof(lags));
++    for (int h = 0; h < PREV_HORIZONTE; h++) {
++        float x[N];
++        montar_x(x, lags, idx_prox + h);
++        float yh = produto(s_theta, x);
++        if (yh < 0.0f) yh = 0.0f;                 /* demanda não é negativa */
++        out[h] = yh;
++        memmove(&lags[1], &lags[0], (P - 1) * sizeof(float));
++        lags[0] = yh;
++    }
++}
++
++/* Fecha o intervalo s_idx_atual. Retorna true se gerou resultado. */
++static bool fechar_intervalo(previsao_resultado_t *out) {
++    if (s_n_amostras < PREV_MIN_AMOSTRAS) {
++        /* Poucas amostras (ex.: sistema acabou de ligar no meio do
++         * intervalo) — não confia na média, descarta. */
++        return false;
++    }
++
++    float y = (float)(s_soma_va / (double)s_n_amostras) / 1000.0f;  /* VA -> kVA */
++    uint32_t epoch_inicio = (uint32_t)(s_idx_atual * PREV_INTERVALO_S);
++    s_n_intervalos++;
++
++    /* 1) Avalia a previsão de 1 passo feita no intervalo anterior */
++    if (!isnan(s_prev_1passo) && s_n_hist > 0) {
++        float e_mod = fabsf(y - s_prev_1passo);
++        float e_ing = fabsf(y - s_hist[0]);
++        if (s_n_avaliados == 0) {
++            s_mae_modelo = e_mod;
++            s_mae_ingenuo = e_ing;
++        } else {
++            s_mae_modelo  += PREV_ALFA_ERRO * (e_mod - s_mae_modelo);
++            s_mae_ingenuo += PREV_ALFA_ERRO * (e_ing - s_mae_ingenuo);
++        }
++        s_n_avaliados++;
++    }
++
++    /* 2) Aprende: com o histórico ANTERIOR como entrada e y como alvo */
++    if (s_n_hist >= P) {
++        float x[N];
++        montar_x(x, s_hist, s_idx_atual);
++        rls_atualizar(x, y);
++    }
++
++    /* 2b) Guarda y na memória de 24 h */
++    {
++        int pos = (int)(s_idx_atual % N_DIA);
++        s_dia_val[pos] = y;
++        s_dia_idx[pos] = s_idx_atual;
++    }
++
++    /* 3) Empurra y para o histórico */
++    memmove(&s_hist[1], &s_hist[0], (P - 1) * sizeof(float));
++    s_hist[0] = y;
++    if (s_n_hist < P) s_n_hist++;
++
++    /* 4) Prevê os próximos H intervalos */
++    out->aquecido = (s_n_hist >= P);
++    if (out->aquecido) {
++        prever_horizonte(out->prev_kva, s_idx_atual + 1);
++    } else {
++        for (int h = 0; h < PREV_HORIZONTE; h++) out->prev_kva[h] = y;  /* persistência */
++    }
++    s_prev_1passo = out->prev_kva[0];
++
++    out->epoch_fim_s     = epoch_inicio + PREV_INTERVALO_S;
++    out->intervalo_s     = PREV_INTERVALO_S;
++    out->real_kva        = y;
++    out->mae_modelo_kva  = s_mae_modelo;
++    out->mae_ingenuo_kva = s_mae_ingenuo;
++    out->n_intervalos    = s_n_intervalos;
++    out->n_amostras      = (uint16_t)(s_n_amostras > 0xFFFF ? 0xFFFF : s_n_amostras);
++    return true;
++}
++
++bool previsao_adicionar_amostra(float s_total_va, uint32_t epoch_s,
++                                previsao_resultado_t *out) {
++    if (!isfinite(s_total_va) || s_total_va < 0.0f) return false;
++
++    int64_t idx = (int64_t)(epoch_s / PREV_INTERVALO_S);
++    bool gerou = false;
++
++    if (s_idx_atual < 0) {
++        s_idx_atual = idx;
++    } else if (idx != s_idx_atual) {
++        gerou = fechar_intervalo(out);
++
++        if (idx != s_idx_atual + 1) {
++            /* Buraco nos dados (sistema parado, relógio ajustado pelo
++             * NTP, etc.): os atrasos não são mais consecutivos. Mantém
++             * os coeficientes aprendidos, mas recomeça o histórico. */
++            s_n_hist = 0;
++            s_prev_1passo = NAN;
++        }
++        s_idx_atual = idx;
++        s_soma_va = 0.0;
++        s_n_amostras = 0;
++    }
++
++    s_soma_va += s_total_va;
++    s_n_amostras++;
++    return gerou;
++}
+diff --git a/lib/previsao.h b/lib/previsao.h
+new file mode 100644
+index 0000000..e3a9a50
+--- /dev/null
++++ b/lib/previsao.h
+@@ -0,0 +1,60 @@
++/**
++ * previsao.h — Previsão de demanda (consumo de carga) embarcada
++ *
++ * Modelo: regressão linear autorregressiva com variáveis de calendário,
++ * treinada ONLINE (no próprio microcontrolador) por Mínimos Quadrados
++ * Recursivos (RLS) com fator de esquecimento.
++ *
++ *   ŷ(t+1) = θ0 + θ1·y(t) + ... + θP·y(t−P+1)      (passado recente)
++ *            + θd·y(t+1−1dia)                        (mesmo horário ontem)
++ *            + θs1·sin(2πh/24) + θc1·cos(2πh/24)     (ciclo diário)
++ *            + θs2·sin(4πh/24) + θc2·cos(4πh/24)     (2 picos por dia)
++ *
++ * y = demanda média (kVA) de cada intervalo (ex.: 15 min, como a
++ *     demanda faturada pela distribuidora); h = hora do dia do alvo.
++ *
++ * Por que RLS e não uma rede neural?
++ *  - aprende sozinho, a cada intervalo, sem treino prévio no PC;
++ *  - se adapta se a carga mudar (fator de esquecimento λ);
++ *  - custo: ~(P+6)² ≈ 150 multiplicações por intervalo — microssegundos
++ *    num Cortex-M33 com FPU; memória: ~1 KB + 8 bytes por intervalo do
++ *    dia (96 intervalos de 15 min = 768 B; 1440 de 1 min = 11 KB).
++ *  - é interpretável (dá para mostrar os coeficientes θ na monografia).
++ *
++ * Para comparação justa, o módulo também calcula o erro do modelo
++ * ingênuo de "persistência" (ŷ(t+1) = y(t)). Se o RLS não bater a
++ * persistência, o modelo não está agregando nada — vale relatar isso.
++ */
++#ifndef PREVISAO_H
++#define PREVISAO_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include "config.h"
++
++typedef struct {
++    uint32_t epoch_fim_s;            /* fim do intervalo que acabou de fechar (hora local) */
++    uint32_t intervalo_s;            /* duração de cada intervalo */
++    float    real_kva;               /* demanda média observada no intervalo fechado */
++    float    prev_kva[PREV_HORIZONTE]; /* previsão para os próximos H intervalos */
++    float    mae_modelo_kva;         /* erro absoluto médio (1 passo) do modelo */
++    float    mae_ingenuo_kva;        /* idem para persistência ŷ(t+1)=y(t) */
++    uint32_t n_intervalos;           /* intervalos fechados desde o boot */
++    uint16_t n_amostras;             /* amostras usadas no intervalo fechado */
++    bool     aquecido;               /* já tem histórico suficiente (≥ P intervalos) */
++} previsao_resultado_t;
++
++void previsao_init(void);
++
++/* Alimenta com uma amostra instantânea de potência aparente total (VA)
++ * e o horário local (epoch, em segundos). Retorna true quando um
++ * intervalo fechou — nesse caso *out recebe a nova previsão. */
++bool previsao_adicionar_amostra(float s_total_va, uint32_t epoch_s,
++                                previsao_resultado_t *out);
++
++/* Copia os coeficientes atuais (para imprimir/registrar). n = PREV_N_FEAT */
++void previsao_coeficientes(float *theta_out);
++
++#define PREV_N_FEAT (PREV_ORDEM_AR + 6)
++
++#endif /* PREVISAO_H */
+diff --git a/lib/sd_logger.c b/lib/sd_logger.c
+index 891aec5..cde8a5e 100644
+--- a/lib/sd_logger.c
++++ b/lib/sd_logger.c
+@@ -4,6 +4,8 @@
+  */
+ #include <stdio.h>
+ #include <string.h>
++#include <math.h>
++#include <time.h>
+ 
+ #include "ff.h"
+ #include "diskio.h"
+@@ -16,6 +18,16 @@
+ #include "pico/stdio.h"
+ #include "spi.h"
+ 
++static const char CSV_HEADER[] =
++    "timestamp_ms,data,hora,I_L1_A,I_L2_A,I_L3_A,I_N_A,"
++    "V_F1_V,V_F2_V,V_F3_V,S_L1_VA,S_L2_VA,S_L3_VA,S_total_VA\n";
++/* V_F2_V / V_F3_V ficam VAZIOS quando a fase não tem ZMPT101B; nesse
++ * caso S_L2/S_L3 foram estimadas com a tensão da F1. */
++
++static const char CSV_HEADER_PREV[] =
++    "data_hora_fim,intervalo_s,amostras,real_kVA,prev_1_kVA,prev_2_kVA,"
++    "prev_3_kVA,prev_4_kVA,mae_modelo_kVA,mae_ingenuo_kVA,aquecido\n";
++
+ static FATFS s_fatfs;
+ static FIL   s_file;
+ static bool  s_mounted = false;
+@@ -56,11 +68,10 @@ bool sd_logger_init(void) {
+     s_file_open = true;
+ 
+     if (!arquivo_existe) {
+-        const char header[] =
+-            "timestamp_ms,data,hora,I_L1_A,I_L2_A,I_L3_A,I_N_A,V_rede_V,"
+-            "P_L1_VA,P_L2_VA,P_L3_VA,P_total_VA\n";
++        /* mesmo cabeçalho no boot e ao remontar pelo botão (antes eram
++         * diferentes e as colunas do CSV ficavam desalinhadas) */
+         UINT bw;
+-        f_write(&s_file, header, strlen(header), &bw);
++        f_write(&s_file, CSV_HEADER, strlen(CSV_HEADER), &bw);
+         f_sync(&s_file);
+     }
+ 
+@@ -68,41 +79,45 @@ bool sd_logger_init(void) {
+     return true;
+ }
+ 
+-void sd_logger_write(uint32_t timestamp_ms,
+-                      float i_l1, float i_l2, float i_l3, float i_n,
+-                      float v_rede) {
+-    if (!s_file_open) return;
++static void data_hora(char *data_str, size_t ld, char *hora_str, size_t lh, uint32_t epoch) {
++    time_t t = (time_t)epoch;
++    struct tm tm_info;
++    gmtime_r(&t, &tm_info);
++    snprintf(data_str, ld, "%02d/%02d/%04d",
++             tm_info.tm_mday, tm_info.tm_mon + 1, tm_info.tm_year + 1900);
++    snprintf(hora_str, lh, "%02d:%02d:%02d",
++             tm_info.tm_hour, tm_info.tm_min, tm_info.tm_sec);
++}
+ 
+-    float p_l1 = i_l1 * v_rede;
+-    float p_l2 = i_l2 * v_rede;
+-    float p_l3 = i_l3 * v_rede;
+-    float p_total = p_l1 + p_l2 + p_l3;
++/* float -> texto, ou campo vazio se NaN (fase sem sensor) */
++static void fmt_ou_vazio(char *dst, size_t len, float v, int casas) {
++    if (isnan(v)) dst[0] = '\0';
++    else snprintf(dst, len, "%.*f", casas, (double)v);
++}
+ 
+-    /* Lê data/hora atual do AON timer (gravado por ntp_sync.c). Se o
+-     * AON timer não estiver rodando por algum motivo, cai num valor
+-     * de fallback visível (00/00/0000 00:00:00) em vez de desalinhar
+-     * as colunas do CSV. */
+-    char data_str[11] = "00/00/0000";
+-    char hora_str[9]  = "00:00:00";
++void sd_logger_write(uint32_t timestamp_ms, const float i_a[3], float i_n,
++                     const float v_v[3], const float s_va[3], float s_total_va) {
++    if (!s_file_open) return;
+ 
++    char data_str[16] = "00/00/0000";
++    char hora_str[12] = "00:00:00";
+     struct timespec ts;
+     if (aon_timer_get_time(&ts)) {
+-        time_t t = ts.tv_sec;
+-        struct tm tm_info;
+-        gmtime_r(&t, &tm_info);
+-        snprintf(data_str, sizeof(data_str), "%02d/%02d/%04d",
+-                 tm_info.tm_mday, tm_info.tm_mon + 1, tm_info.tm_year + 1900);
+-        snprintf(hora_str, sizeof(hora_str), "%02d:%02d:%02d",
+-                 tm_info.tm_hour, tm_info.tm_min, tm_info.tm_sec);
++        data_hora(data_str, sizeof(data_str), hora_str, sizeof(hora_str), (uint32_t)ts.tv_sec);
+     }
+ 
+-    char linha[192];
++    char in_s[16], v_s[3][16];
++    fmt_ou_vazio(in_s, sizeof(in_s), i_n, 4);
++    for (int f = 0; f < 3; f++) fmt_ou_vazio(v_s[f], sizeof(v_s[f]), v_v[f], 2);
++
++    char linha[224];
+     int n = snprintf(linha, sizeof(linha),
+-                      "%lu,%s,%s,%.4f,%.4f,%.4f,%.4f,%.2f,%.2f,%.2f,%.2f,%.2f\n",
+-                      (unsigned long)timestamp_ms,
+-                      data_str, hora_str,
+-                      i_l1, i_l2, i_l3, i_n, v_rede,
+-                      p_l1, p_l2, p_l3, p_total);
++                     "%lu,%s,%s,%.4f,%.4f,%.4f,%s,%s,%s,%s,%.2f,%.2f,%.2f,%.2f\n",
++                     (unsigned long)timestamp_ms, data_str, hora_str,
++                     i_a[0], i_a[1], i_a[2], in_s,
++                     v_s[0], v_s[1], v_s[2],
++                     s_va[0], s_va[1], s_va[2], s_total_va);
++    if (n <= 0 || n >= (int)sizeof(linha)) return;
+ 
+     UINT bw;
+     FRESULT fr = f_write(&s_file, linha, (UINT)n, &bw);
+@@ -110,7 +125,34 @@ void sd_logger_write(uint32_t timestamp_ms,
+         printf("[SD] Erro ao escrever linha: %s (%d)\n", FRESULT_str(fr), fr);
+         return;
+     }
+-    f_sync(&s_file); /* garante que os dados cheguem no cartão a cada linha */
++    /* f_sync a cada linha garante os dados no cartão se faltar energia.
++     * Custa ~10-50 ms; se quiser poupar o cartão, sincronize a cada N linhas. */
++    f_sync(&s_file);
++}
++
++void sd_logger_write_previsao(const previsao_resultado_t *r) {
++    if (!s_mounted) return;
++
++    FIL f;
++    FILINFO fno;
++    bool existe = (f_stat(SD_PREV_FILENAME, &fno) == FR_OK);
++    if (f_open(&f, SD_PREV_FILENAME, FA_WRITE | FA_OPEN_APPEND) != FR_OK) return;
++
++    UINT bw;
++    if (!existe) f_write(&f, CSV_HEADER_PREV, strlen(CSV_HEADER_PREV), &bw);
++
++    char d[16], h[12];
++    data_hora(d, sizeof(d), h, sizeof(h), r->epoch_fim_s);
++    char linha[200];
++    int n = snprintf(linha, sizeof(linha), "%s %s,%lu,%u,%.4f",
++                     d, h, (unsigned long)r->intervalo_s, r->n_amostras, r->real_kva);
++    for (int k = 0; k < PREV_HORIZONTE && n < (int)sizeof(linha); k++)
++        n += snprintf(linha + n, sizeof(linha) - n, ",%.4f", r->prev_kva[k]);
++    if (n < (int)sizeof(linha))
++        n += snprintf(linha + n, sizeof(linha) - n, ",%.4f,%.4f,%d\n",
++                      r->mae_modelo_kva, r->mae_ingenuo_kva, r->aquecido ? 1 : 0);
++    if (n > 0 && n < (int)sizeof(linha)) f_write(&f, linha, (UINT)n, &bw);
++    f_close(&f);
+ }
+ 
+ void sd_logger_close(void) {
+@@ -177,11 +219,10 @@ bool sd_logger_mount(void) {
+     s_file_open = true;
+ 
+     if (!arquivo_existe) {
+-        const char header[] =
+-            "timestamp_ms,I_L1_A,I_L2_A,I_L3_A,I_N_A,V_rede_V,"
+-            "P_L1_VA,P_L2_VA,P_L3_VA,P_total_VA\n";
++        /* mesmo cabeçalho no boot e ao remontar pelo botão (antes eram
++         * diferentes e as colunas do CSV ficavam desalinhadas) */
+         UINT bw;
+-        f_write(&s_file, header, strlen(header), &bw);
++        f_write(&s_file, CSV_HEADER, strlen(CSV_HEADER), &bw);
+         f_sync(&s_file);
+     }
+ 
+diff --git a/lib/sd_logger.h b/lib/sd_logger.h
+index 7fe40a1..3024315 100644
+--- a/lib/sd_logger.h
++++ b/lib/sd_logger.h
+@@ -7,19 +7,22 @@
+ 
+ #include <stdbool.h>
+ #include <stdint.h>
++#include "previsao.h"
+ 
+ /* Monta o cartão e cria/abre o arquivo CSV, escrevendo o cabeçalho
+  * se o arquivo ainda não existir. Retorna true se pronto para logar. */
+ bool sd_logger_init(void);
+ 
+ /* Grava uma linha de amostra no CSV.
+- * timestamp_ms: ms desde o boot (troque por RTC se adicionar um).
+- * i_l1..i_n: corrente RMS de cada fase/neutro (A)
+- * v_rede: tensão RMS da rede (V)
+- * As potências (VA) são calculadas dentro da função. */
+-void sd_logger_write(uint32_t timestamp_ms,
+-                      float i_l1, float i_l2, float i_l3, float i_n,
+-                      float v_rede);
++ * i_a[3]: corrente RMS por fase (A); i_n: neutro (NAN = não medido)
++ * v_v[3]: tensão por fase (V), NAN = fase sem sensor (campo vazio)
++ * s_va[3], s_total_va: potência aparente (VA), já calculada no núcleo 1 */
++void sd_logger_write(uint32_t timestamp_ms, const float i_a[3], float i_n,
++                     const float v_v[3], const float s_va[3], float s_total_va);
++
++/* Acrescenta uma linha em SD_PREV_FILENAME com a previsão do intervalo.
++ * Abre/fecha o arquivo a cada chamada (é só uma vez por intervalo). */
++void sd_logger_write_previsao(const previsao_resultado_t *r);
+ 
+ /* Fecha o arquivo e desmonta o cartão com segurança. */
+ void sd_logger_close(void);
+diff --git a/lib/secrets_example.h b/lib/secrets_example.h
+new file mode 100644
+index 0000000..10ac5d0
+--- /dev/null
++++ b/lib/secrets_example.h
+@@ -0,0 +1,14 @@
++/**
++ * secrets_example.h — MODELO. Copie para lib/secrets.h e preencha.
++ * lib/secrets.h está no .gitignore e nunca deve ir para o GitHub.
++ */
++#ifndef SECRETS_H
++#define SECRETS_H
++
++#define WIFI_SSID        "nome_da_rede"
++#define WIFI_PASSWORD    "senha_da_rede"
++
++#define BASE44_APP_ID    "id_do_app_base44"
++#define BASE44_API_KEY   "NOVA_chave_gerada_no_base44"
++
++#endif /* SECRETS_H */
+diff --git a/lib/wdt_mgr.c b/lib/wdt_mgr.c
+new file mode 100644
+index 0000000..e7fea5f
+--- /dev/null
++++ b/lib/wdt_mgr.c
+@@ -0,0 +1,127 @@
++/**
++ * wdt_mgr.c — ver wdt_mgr.h
++ *
++ * Registradores scratch usados (sobrevivem a reset por watchdog, zeram
++ * só ao desligar a alimentação):
++ *   scratch[0] = (MAGIC << 16) | contador_de_resets
++ *   scratch[1] = etapa_core0 | (etapa_core1 << 8)
++ * scratch[2..7] ficam livres: o SDK usa 4-7 e o bootrom do RP2350 pode
++ * usar 2-3 para parâmetros de reboot.
++ */
++#include <stdio.h>
++#include "pico/stdlib.h"
++#include "hardware/watchdog.h"
++#include "hardware/structs/watchdog.h"
++
++#include "config.h"
++#include "wdt_mgr.h"
++
++#define WDT_MAGIC  0x7CC1u
++
++static volatile uint32_t s_core1_heartbeat_ms = 0;
++static volatile bool     s_monitorar_core1    = false;
++static bool              s_reiniciou_wdt      = false;
++static bool              s_aviso_core1_dado   = false;
++static wdt_etapa_t       s_etapa_travada_c0   = (wdt_etapa_t)0;
++
++static inline uint32_t agora_ms(void) {
++    return to_ms_since_boot(get_absolute_time());
++}
++
++const char *wdt_mgr_nome_etapa(uint32_t etapa) {
++    switch (etapa) {
++        case ETAPA_BOOT:          return "BOOT";
++        case ETAPA_SD:            return "SD";
++        case ETAPA_WIFI:          return "WIFI";
++        case ETAPA_NTP:           return "NTP";
++        case ETAPA_LOOP:          return "LOOP";
++        case ETAPA_BASE44:        return "BASE44";
++        case ETAPA_OLED:          return "OLED";
++        case ETAPA_C1_CALIBRACAO: return "C1_CALIBRACAO";
++        case ETAPA_C1_MEDICAO:    return "C1_MEDICAO";
++        case ETAPA_C1_PREVISAO:   return "C1_PREVISAO";
++        default:                  return "?";
++    }
++}
++
++void wdt_mgr_init(uint32_t timeout_ms) {
++    uint32_t s0 = watchdog_hw->scratch[0];
++    uint32_t s1 = watchdog_hw->scratch[1];
++    uint32_t contador = ((s0 >> 16) == WDT_MAGIC) ? (s0 & 0xFFFFu) : 0;
++
++    /* watchdog_enable_caused_reboot() só é verdadeiro para estouro real
++     * do watchdog — não conta watchdog_reboot() feito de propósito. */
++    s_reiniciou_wdt = watchdog_enable_caused_reboot();
++
++    if (s_reiniciou_wdt) {
++        contador++;
++        s_etapa_travada_c0 = (wdt_etapa_t)(s1 & 0xFF);
++        printf("\n!!! [WDT] Reinicio causado pelo WATCHDOG (#%lu desde energizacao)\n",
++               (unsigned long)contador);
++        printf("!!! [WDT] Etapa do nucleo 0 no travamento: %s\n",
++               wdt_mgr_nome_etapa(s1 & 0xFF));
++        printf("!!! [WDT] Etapa do nucleo 1 no travamento: %s\n\n",
++               wdt_mgr_nome_etapa((s1 >> 8) & 0xFF));
++    } else {
++        contador = 0;  /* energização normal ou reset pelo botão/RUN */
++    }
++
++    watchdog_hw->scratch[0] = (WDT_MAGIC << 16) | (contador & 0xFFFFu);
++    watchdog_hw->scratch[1] = ETAPA_BOOT;
++
++    /* pause_on_debug = true: não reinicia enquanto você estiver parado
++     * num breakpoint com o depurador (SWD). */
++    watchdog_enable(timeout_ms, true);
++    printf("[WDT] Watchdog habilitado: %lu ms\n", (unsigned long)timeout_ms);
++}
++
++wdt_etapa_t wdt_mgr_etapa_travada_core0(void) {
++    return s_etapa_travada_c0;
++}
++
++bool wdt_mgr_reiniciou_por_watchdog(void) {
++    return s_reiniciou_wdt;
++}
++
++uint32_t wdt_mgr_contador_resets(void) {
++    return watchdog_hw->scratch[0] & 0xFFFFu;
++}
++
++void wdt_mgr_heartbeat_core1(void) {
++    s_core1_heartbeat_ms = agora_ms();
++}
++
++void wdt_mgr_monitorar_core1(bool ativo) {
++    s_core1_heartbeat_ms = agora_ms();
++    s_monitorar_core1 = ativo;
++}
++
++void wdt_mgr_service(void) {
++    if (s_monitorar_core1) {
++        uint32_t silencio = agora_ms() - s_core1_heartbeat_ms;
++        if (silencio > WDT_CORE1_SILENCIO_MAX_MS) {
++            /* Núcleo 1 parou de responder: NÃO alimenta. O watchdog vai
++             * estourar e reiniciar o chip. */
++            if (!s_aviso_core1_dado) {
++                printf("[WDT] Nucleo 1 sem batimento ha %lu ms — deixando o watchdog reiniciar\n",
++                       (unsigned long)silencio);
++                s_aviso_core1_dado = true;
++            }
++            return;
++        }
++    }
++    watchdog_update();
++}
++
++/* Os dois núcleos escrevem no mesmo registrador, cada um no seu byte.
++ * hw_clear_bits/hw_set_bits usam os aliases atômicos do barramento, então
++ * um núcleo nunca sobrescreve o byte do outro (sem precisar de mutex). */
++void wdt_mgr_etapa_core0(wdt_etapa_t etapa) {
++    hw_clear_bits(&watchdog_hw->scratch[1], 0xFFu);
++    hw_set_bits(&watchdog_hw->scratch[1], (uint32_t)etapa & 0xFFu);
++}
++
++void wdt_mgr_etapa_core1(wdt_etapa_t etapa) {
++    hw_clear_bits(&watchdog_hw->scratch[1], 0xFF00u);
++    hw_set_bits(&watchdog_hw->scratch[1], ((uint32_t)etapa & 0xFFu) << 8);
++}
+diff --git a/lib/wdt_mgr.h b/lib/wdt_mgr.h
+new file mode 100644
+index 0000000..c140425
+--- /dev/null
++++ b/lib/wdt_mgr.h
+@@ -0,0 +1,67 @@
++/**
++ * wdt_mgr.h — Gerenciador do watchdog de hardware (RP2350)
++ *
++ * Ideia: o watchdog é UM só para o chip inteiro, mas o sistema tem dois
++ * núcleos. Se só o núcleo 0 alimentasse o watchdog, um travamento no
++ * núcleo 1 (medição + previsão) passaria despercebido. Por isso:
++ *
++ *   - o núcleo 1 só publica um "batimento" (heartbeat) com o horário;
++ *   - o núcleo 0 é o único que chama watchdog_update(), e SÓ alimenta
++ *     se o batimento do núcleo 1 for recente.
++ *
++ * Se qualquer um dos dois travar, o watchdog deixa de ser alimentado e
++ * o chip reinicia sozinho. Depois do reboot, wdt_mgr_init() informa se
++ * o reset veio do watchdog e em qual etapa cada núcleo estava, usando
++ * os registradores scratch (que sobrevivem ao reset do watchdog).
++ */
++#ifndef WDT_MGR_H
++#define WDT_MGR_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/* Etapas gravadas em scratch para diagnóstico pós-reset */
++typedef enum {
++    ETAPA_BOOT = 1,
++    ETAPA_SD,
++    ETAPA_WIFI,
++    ETAPA_NTP,
++    ETAPA_LOOP,
++    ETAPA_BASE44,
++    ETAPA_OLED,
++    ETAPA_C1_CALIBRACAO,
++    ETAPA_C1_MEDICAO,
++    ETAPA_C1_PREVISAO,
++} wdt_etapa_t;
++
++/* Chamar uma vez, no início do main(). Habilita o watchdog. */
++void wdt_mgr_init(uint32_t timeout_ms);
++
++/* true se o boot atual foi causado pelo watchdog (travamento). */
++bool wdt_mgr_reiniciou_por_watchdog(void);
++
++/* Quantos resets por watchdog desde a última energização. */
++uint32_t wdt_mgr_contador_resets(void);
++
++/* Núcleo 0: alimenta o watchdog (se o núcleo 1 estiver vivo).
++ * Pode ser chamada quantas vezes quiser, inclusive dentro de laços de
++ * espera longos (WiFi, TLS, NTP). */
++void wdt_mgr_service(void);
++
++/* Núcleo 1: avisa que está vivo. Chamar a cada ciclo de medição. */
++void wdt_mgr_heartbeat_core1(void);
++
++/* Liga a vigilância do núcleo 1 (chamar logo após lançá-lo). */
++void wdt_mgr_monitorar_core1(bool ativo);
++
++/* Marca a etapa atual de cada núcleo (diagnóstico pós-reset). */
++void wdt_mgr_etapa_core0(wdt_etapa_t etapa);
++void wdt_mgr_etapa_core1(wdt_etapa_t etapa);
++
++const char *wdt_mgr_nome_etapa(uint32_t etapa);
++
++/* Etapa em que o núcleo 0 estava quando o watchdog estourou
++ * (0 se o boot não foi causado pelo watchdog). */
++wdt_etapa_t wdt_mgr_etapa_travada_core0(void);
++
++#endif /* WDT_MGR_H */
+diff --git a/tools/teste_previsao_pc.c b/tools/teste_previsao_pc.c
+new file mode 100644
+index 0000000..bc5f8ab
+--- /dev/null
++++ b/tools/teste_previsao_pc.c
+@@ -0,0 +1,106 @@
++/**
++ * teste_previsao_pc.c — testa o previsao.c NO COMPUTADOR, sem a placa.
++ *
++ * Modo 1 (sintético): gera uma carga residencial artificial (perfil diário
++ * + ruído + eletrodomésticos ligando/desligando) e mostra se o modelo
++ * erra menos que a persistência.
++ *
++ * Modo 2 (dados reais): lê o CSV gravado no SD (qualidade_energia_v2.csv)
++ * e reproduz as amostras no mesmo código que roda no núcleo 1.
++ *
++ * Compilar (na pasta TCC_V1):
++ *   gcc -O2 -Ilib -DPREV_INTERVALO_S=900 tools/teste_previsao_pc.c lib/previsao.c -lm -o teste
++ *   ./teste                       (sintético)
++ *   ./teste qualidade_energia_v2.csv   (dados do SD)
++ */
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include "previsao.h"
++
++static double randn(void) {
++    double u1 = (rand() + 1.0) / (RAND_MAX + 2.0), u2 = (rand() + 1.0) / (RAND_MAX + 2.0);
++    return sqrt(-2.0 * log(u1)) * cos(2.0 * M_PI * u2);
++}
++
++/* perfil diário típico (kVA) */
++static double perfil(double h) {
++    double base = 0.4;
++    base += 1.6 * exp(-pow((h - 7.5) / 1.0, 2));    /* manhã: chuveiro/café */
++    base += 0.6 * exp(-pow((h - 12.5) / 1.2, 2));   /* almoço */
++    base += 2.4 * exp(-pow((h - 19.5) / 1.8, 2));   /* noite */
++    return base;
++}
++
++static void relatorio(uint32_t n, double se_m, double se_i, double sa_m, double sa_i) {
++    printf("\nIntervalos avaliados: %u (PREV_INTERVALO_S = %d s)\n", n, PREV_INTERVALO_S);
++    printf("MAE  modelo RLS   : %.4f kVA\n", sa_m / n);
++    printf("MAE  persistência : %.4f kVA\n", sa_i / n);
++    printf("RMSE modelo RLS   : %.4f kVA\n", sqrt(se_m / n));
++    printf("RMSE persistência : %.4f kVA\n", sqrt(se_i / n));
++    printf("Ganho sobre persistência (MAE): %.1f %%\n", 100.0 * (1.0 - sa_m / sa_i));
++    float th[PREV_N_FEAT];
++    previsao_coeficientes(th);
++    printf("theta final:");
++    for (int i = 0; i < PREV_N_FEAT; i++) printf(" %.3f", th[i]);
++    printf("\n");
++}
++
++int main(int argc, char **argv) {
++    previsao_init();
++    previsao_resultado_t r;
++    float prev_anterior = NAN, real_anterior = NAN;
++    double se_m = 0, se_i = 0, sa_m = 0, sa_i = 0;
++    uint32_t n = 0;
++
++    #define AVALIA() do { \
++        if (r.aquecido && !isnan(prev_anterior)) { \
++            double em = r.real_kva - prev_anterior, ei = r.real_kva - real_anterior; \
++            se_m += em*em; se_i += ei*ei; sa_m += fabs(em); sa_i += fabs(ei); n++; } \
++        prev_anterior = r.prev_kva[0]; real_anterior = r.real_kva; } while (0)
++
++    if (argc > 1) {
++        FILE *f = fopen(argv[1], "r");
++        if (!f) { perror(argv[1]); return 1; }
++        char linha[512];
++        if (!fgets(linha, sizeof(linha), f)) return 1;  /* cabeçalho */
++        while (fgets(linha, sizeof(linha), f)) {
++            /* timestamp_ms,data,hora,...,S_total_VA (última coluna) */
++            int d, mo, a, h, mi, s;
++            char *c1 = strchr(linha, ',');
++            if (!c1 || sscanf(c1 + 1, "%d/%d/%d,%d:%d:%d", &d, &mo, &a, &h, &mi, &s) != 6) continue;
++            char *ult = strrchr(linha, ',');
++            float s_va = strtof(ult + 1, NULL);
++            struct tm tm = { .tm_year = a - 1900, .tm_mon = mo - 1, .tm_mday = d,
++                             .tm_hour = h, .tm_min = mi, .tm_sec = s };
++            uint32_t epoch = (uint32_t)timegm(&tm);
++            if (previsao_adicionar_amostra(s_va, epoch, &r)) AVALIA();
++        }
++        fclose(f);
++    } else {
++        srand(42);
++        const int dias = 21;
++        double ruido = 0.0, aparelho = 0.0;
++        double chuveiro_ini = 0;            /* horário do banho muda um pouco por dia */
++        uint32_t t0 = 1767225600u;          /* 2026-01-01 00:00 */
++        for (uint32_t t = 0; t < dias * 86400u; t += 1) {   /* 1 amostra/s */
++            double h = fmod(t / 3600.0, 24.0);
++            if (t % 86400u == 0) chuveiro_ini = 6.8 + 0.5 * randn() * 0.5;
++            ruido = 0.999 * ruido + 0.01 * randn();
++            /* aparelho de 1,2 kVA (geladeira/ferro/micro-ondas): liga com
++             * mais probabilidade de dia que de madrugada */
++            double p_liga = (h > 6 && h < 23) ? 1.0 / 2000 : 1.0 / 20000;
++            if ((double)rand() / RAND_MAX < (aparelho > 0 ? 1.0 / 1500 : p_liga))
++                aparelho = (aparelho > 0) ? 0.0 : 1.2;
++            double chuveiro = (h > chuveiro_ini && h < chuveiro_ini + 0.25) ? 4.5 : 0.0;
++            double kva = perfil(h) + ruido + aparelho + chuveiro;
++            if (kva < 0) kva = 0;
++            if (previsao_adicionar_amostra((float)(kva * 1000.0), t0 + t, &r)) AVALIA();
++        }
++    }
++    if (n == 0) { printf("Nenhum intervalo avaliado.\n"); return 1; }
++    relatorio(n, se_m, se_i, sa_m, sa_i);
++    return 0;
++}

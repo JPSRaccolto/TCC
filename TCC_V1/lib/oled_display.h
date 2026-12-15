@@ -20,6 +20,7 @@ typedef enum {
     PAGE_MEASUREMENTS_1,   /* Página 1: L1, L2, Tensão */
     PAGE_MEASUREMENTS_2,   /* Página 2: L3, N */
     PAGE_SYSTEM_INFO,      /* Página 3: Info do sistema (SD) */
+    PAGE_PREVISAO,         /* Página 4: previsão de demanda (núcleo 1) */
     NUM_PAGES
 } display_page_t;
 
@@ -29,6 +30,10 @@ void oled_display_show(float i_l1, float i_l2, float i_l3, float i_n,
                         float v_rede, sd_status_t sd_status);
 
 void oled_display_next_page(void);
+
+/* Atualiza os números mostrados na página de previsão. */
+void oled_display_set_previsao(float real_kva, float prev_kva, float mae_modelo,
+                               float mae_ingenuo, bool aquecido, bool valido);
 
 void oled_display_set_page(display_page_t page);
 
