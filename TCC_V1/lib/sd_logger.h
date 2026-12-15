@@ -7,19 +7,22 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "previsao.h"
 
 /* Monta o cartão e cria/abre o arquivo CSV, escrevendo o cabeçalho
  * se o arquivo ainda não existir. Retorna true se pronto para logar. */
 bool sd_logger_init(void);
 
 /* Grava uma linha de amostra no CSV.
- * timestamp_ms: ms desde o boot (troque por RTC se adicionar um).
- * i_l1..i_n: corrente RMS de cada fase/neutro (A)
- * v_rede: tensão RMS da rede (V)
- * As potências (VA) são calculadas dentro da função. */
-void sd_logger_write(uint32_t timestamp_ms,
-                      float i_l1, float i_l2, float i_l3, float i_n,
-                      float v_rede);
+ * i_a[3]: corrente RMS por fase (A); i_n: neutro (NAN = não medido)
+ * v_v[3]: tensão por fase (V), NAN = fase sem sensor (campo vazio)
+ * s_va[3], s_total_va: potência aparente (VA), já calculada no núcleo 1 */
+void sd_logger_write(uint32_t timestamp_ms, const float i_a[3], float i_n,
+                     const float v_v[3], const float s_va[3], float s_total_va);
+
+/* Acrescenta uma linha em SD_PREV_FILENAME com a previsão do intervalo.
+ * Abre/fecha o arquivo a cada chamada (é só uma vez por intervalo). */
+void sd_logger_write_previsao(const previsao_resultado_t *r);
 
 /* Fecha o arquivo e desmonta o cartão com segurança. */
 void sd_logger_close(void);

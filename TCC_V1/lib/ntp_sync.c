@@ -22,13 +22,16 @@
 #include <stdint.h>
 #include "pico/stdlib.h"
 #include "pico/aon_timer.h"
+#include "pico/stdio_usb.h"
 #include "pico/cyw43_arch.h"
 #include "lwip/apps/sntp.h"
 #include "lwip/dns.h"
 #include "lwip/tcp.h"
 #include "ntp_sync.h"
+#include "wdt_mgr.h"
 
-#define SNTP_TIMEOUT_MS 10000  /* timeout de 10s pra sincronizar via NTP */
+#define SNTP_TIMEOUT_MS 10000
+#define NTP_MANUAL_TIMEOUT_MS 30000  /* espera no máx. 30 s pela digitação */  /* timeout de 10s pra sincronizar via NTP */
 
 #define HTTP_TIME_HOST    "ntp.br"
 #define HTTP_TIME_PORT    80
@@ -112,13 +115,25 @@ static bool read_datetime_from_user(struct tm *tm_out) {
     fflush(stdout);
 
     /* Lê até 29 caracteres ou newline */
+    /* getchar() bloqueava PARA SEMPRE quando não havia ninguém no
+     * terminal USB — com watchdog isso viraria um loop de resets.
+     * Agora: só pergunta se o USB estiver conectado, e desiste depois
+     * de NTP_MANUAL_TIMEOUT_MS, alimentando o watchdog enquanto espera. */
+    if (!stdio_usb_connected()) {
+        printf("[NTP] Sem terminal USB — pulando entrada manual\n");
+        return false;
+    }
+    uint32_t inicio_ms = to_ms_since_boot(get_absolute_time());
     int i = 0;
     while (i < (int)sizeof(input) - 1) {
-        int c = getchar();
-        if (c < 0) {
-            /* timeout ou erro */
+        wdt_mgr_service();
+        if (to_ms_since_boot(get_absolute_time()) - inicio_ms > NTP_MANUAL_TIMEOUT_MS) {
+            printf("\n[NTP] Tempo esgotado para entrada manual\n");
             return false;
         }
+        int c = getchar_timeout_us(200 * 1000);
+        if (c == PICO_ERROR_TIMEOUT) continue;
+        if (c < 0) return false;
         if (c == '\n' || c == '\r') {
             break;
         }
@@ -178,15 +193,18 @@ void ntp_sync_set_system_time(uint32_t sec) {
  */
 static bool try_sntp_sync(void) {
     printf("[NTP] Iniciando sincronização SNTP (UDP/123)...\n");
+    cyw43_arch_lwip_begin();
     sntp_setservername(0, "pool.ntp.org");
     sntp_setoperatingmode(SNTP_OPMODE_POLL);
     sntp_init();
+    cyw43_arch_lwip_end();
 
     sntp_time_received = false;
     uint32_t start_ms = to_ms_since_boot(get_absolute_time());
 
     while (!sntp_time_received) {
         cyw43_arch_poll();
+        wdt_mgr_service();
 
         if (to_ms_since_boot(get_absolute_time()) - start_ms > SNTP_TIMEOUT_MS) {
             printf("[NTP] Timeout SNTP (%u ms) — porta UDP/123 pode estar bloqueada nesta rede\n",
@@ -197,7 +215,9 @@ static bool try_sntp_sync(void) {
         sleep_ms(10);
     }
 
+    cyw43_arch_lwip_begin();
     sntp_stop();
+    cyw43_arch_lwip_end();
 
     return sntp_time_received;
 }
@@ -353,13 +373,16 @@ static bool try_http_sync(void) {
     printf("[NTP] Tentando fallback via HTTP (porta 80), host '%s'...\n", HTTP_TIME_HOST);
 
     http_dns_done = false;
+    cyw43_arch_lwip_begin();
     err_t dns_err = dns_gethostbyname(HTTP_TIME_HOST, &http_resolved_addr, http_dns_cb, NULL);
+    cyw43_arch_lwip_end();
 
     if (dns_err == ERR_INPROGRESS) {
         uint32_t start_ms = to_ms_since_boot(get_absolute_time());
         while (!http_dns_done &&
                (to_ms_since_boot(get_absolute_time()) - start_ms) < HTTP_DNS_TIMEOUT_MS) {
             cyw43_arch_poll();
+            wdt_mgr_service();
             sleep_ms(10);
         }
         if (!http_dns_done) {
@@ -374,8 +397,10 @@ static bool try_http_sync(void) {
     http_time_ctx_t ctx;
     memset(&ctx, 0, sizeof(ctx));
 
+    cyw43_arch_lwip_begin();
     struct tcp_pcb *pcb = tcp_new();
     if (!pcb) {
+        cyw43_arch_lwip_end();
         printf("[HTTP-TIME] Falha ao criar socket TCP\n");
         return false;
     }
@@ -385,6 +410,7 @@ static bool try_http_sync(void) {
     tcp_err(pcb, http_time_err_cb);
 
     err_t c_err = tcp_connect(pcb, &http_resolved_addr, HTTP_TIME_PORT, http_time_connected_cb);
+    cyw43_arch_lwip_end();
     if (c_err != ERR_OK) {
         printf("[HTTP-TIME] Erro ao conectar (código %d)\n", c_err);
         return false;
@@ -393,6 +419,7 @@ static bool try_http_sync(void) {
     uint32_t start_ms = to_ms_since_boot(get_absolute_time());
     while (!ctx.done && (to_ms_since_boot(get_absolute_time()) - start_ms) < HTTP_TIMEOUT_MS) {
         cyw43_arch_poll();
+        wdt_mgr_service();
         sleep_ms(10);
     }
 
@@ -407,11 +434,7 @@ static bool try_http_sync(void) {
 
     return parse_http_date_header(ctx.buf);
 }
-bool ntp_sync_time_wifi_connected(void) {
-    printf("\n================================================\n");
-    printf("  Sincronização de Hora (NTP / HTTP)\n");
-    printf("================================================\n\n");
-
+bool ntp_sync_tentar_rede(void) {
     /* 1) Tenta via SNTP (UDP/123) */
     if (try_sntp_sync()) {
         printf("[NTP] Sincronização via SNTP concluída com sucesso!\n\n");
@@ -423,6 +446,15 @@ bool ntp_sync_time_wifi_connected(void) {
         printf("[NTP] Sincronização via HTTP concluída com sucesso!\n\n");
         return true;
     }
+    return false;
+}
+
+bool ntp_sync_time_wifi_connected(void) {
+    printf("\n================================================\n");
+    printf("  Sincronização de Hora (NTP / HTTP)\n");
+    printf("================================================\n\n");
+
+    if (ntp_sync_tentar_rede()) return true;
 
     printf("[NTP] SNTP e HTTP falharam, tentando entrada manual...\n");
 

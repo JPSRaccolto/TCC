@@ -23,4 +23,8 @@
  */
 bool ntp_sync_time(const char *wifi_ssid, const char *wifi_password);
 bool ntp_sync_time_wifi_connected(void);
+
+/* Só SNTP -> HTTP, sem pedir hora pelo terminal. Para ressincronizar
+ * em segundo plano depois que a rede voltar. */
+bool ntp_sync_tentar_rede(void);
 #endif /* NTP_SYNC_H */

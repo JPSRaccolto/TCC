@@ -44,6 +44,9 @@ add_executable(TCC_V1
         lib/ssd1306.c
         lib/ntp_sync.c
         lib/base44_client.c
+        lib/wdt_mgr.c
+        lib/previsao.c
+        lib/nucleo1.c
 )
 
 pico_set_program_name(TCC_V1 "TCC_V1")
@@ -55,6 +58,8 @@ pico_enable_stdio_usb(TCC_V1 1)
 
 target_link_libraries(TCC_V1
         pico_stdlib
+        pico_multicore
+        hardware_watchdog
         FatFs_SPI
         hardware_adc
         hardware_clocks
